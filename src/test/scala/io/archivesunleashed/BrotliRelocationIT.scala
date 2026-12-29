@@ -26,27 +26,28 @@ import scala.collection.JavaConverters._
 
 /**
  * Guards against a real regression: Sparkling's HttpMessage decodes Content-Encoding: br bodies
- * via commons-compress's BrotliCompressorInputStream, which needs org.brotli.dec.BrotliInputStream
- * (a separate dependency AUT declares -- see the org.brotli:dec entry in pom.xml). A real Spark
- * distribution bundles its own, older commons-compress that lacks that decoder (e.g.
- * spark-3.5.9-bin-hadoop3/jars/commons-compress-1.23.0.jar). Since the JVM resolves an unqualified
- * class name via the parent (system) class loader first, it's Spark's own copy of
- * BrotliCompressorInputStream that actually runs against a real spark-shell/spark-submit job, not
- * this fat jar's -- and it fails with NoClassDefFoundError, a fatal LinkageError, failing whatever
- * Spark job hit a Brotli-encoded record. (This is exactly what happened running images() against a
- * real crawl.) The fix is relocating org.apache.commons.compress. in the shade-plugin config, the
- * same way commons-io and Guava already are, for the same reason: so Sparkling's bundled classes
- * call a package-renamed BrotliCompressorInputStream that exists only in this fat jar, right
- * alongside the decoder, leaving no shared name for Spark's own copy to shadow.
+ * via commons-compress's BrotliCompressorInputStream, which needs
+ * org.brotli.dec.BrotliInputStream (a separate dependency AUT declares -- see the org.brotli:dec
+ * entry in pom.xml). A real Spark distribution bundles its own, older commons-compress that lacks
+ * that decoder (e.g. spark-3.5.9-bin-hadoop3/jars/commons-compress-1.23.0.jar). Since the JVM
+ * resolves an unqualified class name via the parent (system) class loader first, it's Spark's own
+ * copy of BrotliCompressorInputStream that actually runs against a real spark-shell/spark-submit
+ * job, not this fat jar's -- and it fails with NoClassDefFoundError, a fatal LinkageError,
+ * failing whatever Spark job hit a Brotli-encoded record. (This is exactly what happened running
+ * images() against a real crawl.) The fix is relocating org.apache.commons.compress. in the
+ * shade-plugin config, the same way commons-io and Guava already are, for the same reason: so
+ * Sparkling's bundled classes call a package-renamed BrotliCompressorInputStream that exists only
+ * in this fat jar, right alongside the decoder, leaving no shared name for Spark's own copy to
+ * shadow.
  *
  * `mvn test` alone can't catch a regression here, for a different reason than
  * ShadedJarClasspathIT's neighbouring commons-io check: there's no un-relocated dependency to run
- * a probe against, since AUT's own code never calls commons-compress directly, only Sparkling does,
- * transitively. Reconstructing a real HttpMessage with a Content-Encoding: br body just to exercise
- * this one decode path would mostly test Sparkling's own API, not AUT's build. Instead, this checks
- * the actual mechanism the fix relies on: that Sparkling's compiled http package classes, once
- * merged into the fat jar, were rewritten by the shade plugin to reference the relocated
- * BrotliCompressorInputStream rather than the original, un-relocated one.
+ * a probe against, since AUT's own code never calls commons-compress directly, only Sparkling
+ * does, transitively. Reconstructing a real HttpMessage with a Content-Encoding: br body just to
+ * exercise this one decode path would mostly test Sparkling's own API, not AUT's build. Instead,
+ * this checks the actual mechanism the fix relies on: that Sparkling's compiled http package
+ * classes, once merged into the fat jar, were rewritten by the shade plugin to reference the
+ * relocated BrotliCompressorInputStream rather than the original, un-relocated one.
  */
 @RunWith(classOf[JUnitRunner])
 class BrotliRelocationIT extends FunSuite {

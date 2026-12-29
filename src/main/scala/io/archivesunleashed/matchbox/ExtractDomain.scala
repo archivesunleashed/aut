@@ -15,7 +15,11 @@
  */
 package io.archivesunleashed.matchbox
 
-import java.net.URL
+import java.io.IOException
+import java.net.{URI, URL}
+import java.net.http.{HttpClient, HttpRequest, HttpResponse}
+import java.nio.charset.StandardCharsets
+import java.time.Duration
 import org.apache.spark.SparkContext
 import org.apache.spark.broadcast.Broadcast
 
@@ -50,21 +54,36 @@ object ExtractDomain {
     }
   }
 
+  private val SuffixListUrl = "https://publicsuffix.org/list/public_suffix_list.dat"
+  // Fetched with java.net.http.HttpClient rather than java.net.URL (e.g. Source.fromURL) on
+  // purpose: Spark SQL installs Hadoop's FsUrlStreamHandlerFactory as the JVM-wide URL handler,
+  // and older Hadoop versions (hadoop-common 2.7.x, which AUT declares) route https:// through
+  // Hadoop's HttpsFileSystem, which itself opens a java.net.URL -- recursing until
+  // StackOverflowError. HttpClient doesn't go through URL stream handlers at all.
+
   lazy val Suffixes: Set[String] = {
-    val source = scala.io.Source
-      .fromURL("https://publicsuffix.org/list/public_suffix_list.dat", "utf-8")
-    try {
-      source.getLines
-        .map(_.trim)
-        .filter(_.nonEmpty)
-        .filter(!_.startsWith("//"))
-        .toSet
-    } catch {
-      case _: Exception =>
-        Set.empty
-    } finally {
-      source.close()
+    val client = HttpClient
+      .newBuilder()
+      .connectTimeout(Duration.ofSeconds(30))
+      .followRedirects(HttpClient.Redirect.NORMAL)
+      .build()
+    val request = HttpRequest
+      .newBuilder(URI.create(SuffixListUrl))
+      .timeout(Duration.ofSeconds(60))
+      .GET()
+      .build()
+    val response =
+      client.send(request, HttpResponse.BodyHandlers.ofString(StandardCharsets.UTF_8))
+    if (response.statusCode() != 200) {
+      throw new IOException(s"Fetching $SuffixListUrl returned HTTP ${response.statusCode()}")
     }
+    response
+      .body()
+      .linesIterator
+      .map(_.trim)
+      .filter(_.nonEmpty)
+      .filter(!_.startsWith("//"))
+      .toSet
   }
 
   /**

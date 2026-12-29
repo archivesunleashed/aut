@@ -36,8 +36,8 @@ object SparklingArchiveRecord {
    * skipped (an empty array is returned) instead of being read.
    *
    * A JVM byte array cannot hold much more than 2 GiB, so reading a bigger payload throws an
-   * OutOfMemoryError. That is a fatal error, which the Try in getBinaryBytes does not catch, so
-   * a single oversized record would otherwise fail its task, and after Spark's retries the whole
+   * OutOfMemoryError. That is a fatal error, which the Try in getBinaryBytes does not catch, so a
+   * single oversized record would otherwise fail its task, and after Spark's retries the whole
    * job, no matter how much heap is available. Override with -Daut.maxBinaryBytes=<bytes>.
    */
   val MaxBinaryBytes: Long = sys.props
