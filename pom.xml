@@ -33,7 +33,7 @@
     <github-site.plugin.version>0.12</github-site.plugin.version>
     <gpg.plugin.version>1.6</gpg.plugin.version>
     <build-helper.plugin.version>3.0.0</build-helper.plugin.version>
-    <deploy.plugin.version>2.8.2</deploy.plugin.version>
+    <central-publishing.plugin.version>0.12.0</central-publishing.plugin.version>
     <site.plugin.version>3.3</site.plugin.version>
     <project-info-reports.plugin.version>2.7</project-info-reports.plugin.version>
     <doxia-markdown.plugin.version>1.7</doxia-markdown.plugin.version>
@@ -302,10 +302,20 @@
           </dependency>
         </dependencies>
       </plugin>
-      <!-- GitHub Pages -->
+      <!-- Publish releases to Maven Central through the Central Publisher Portal.
+           Replaces maven-deploy-plugin for `mvn deploy`. The server id must match
+           the <server> holding the Portal user token in ~/.m2/settings.xml. -->
       <plugin>
-        <artifactId>maven-deploy-plugin</artifactId>
-        <version>${deploy.plugin.version}</version>
+        <groupId>org.sonatype.central</groupId>
+        <artifactId>central-publishing-maven-plugin</artifactId>
+        <version>${central-publishing.plugin.version}</version>
+        <extensions>true</extensions>
+        <configuration>
+          <publishingServerId>central</publishingServerId>
+          <!-- Upload and validate, then publish by hand in the Portal. -->
+          <autoPublish>false</autoPublish>
+          <waitUntil>validated</waitUntil>
+        </configuration>
       </plugin>
       <plugin>
         <artifactId>maven-site-plugin</artifactId>
@@ -724,47 +734,12 @@
     </profile>
   </profiles>
 
-  <pluginRepositories>
-    <pluginRepository>
-      <id>sonatype-nexus-snapshots</id>
-      <name>Sonatype Nexus Snapshots</name>
-      <url>https://oss.sonatype.org/content/repositories/snapshots</url>
-      <releases>
-        <enabled>false</enabled>
-      </releases>
-      <snapshots>
-        <enabled>true</enabled>
-      </snapshots>
-    </pluginRepository>
-
-    <pluginRepository>
-      <id>sonatype-nexus-staging</id>
-      <name>Nexus Release Repository</name>
-      <url>https://oss.sonatype.org/content/repositories/releases</url>
-      <releases>
-        <enabled>true</enabled>
-      </releases>
-      <snapshots>
-        <enabled>false</enabled>
-      </snapshots>
-    </pluginRepository>
-  </pluginRepositories>
-
   <distributionManagement>
     <site>
       <id>gh-pages</id>
       <name>Deployment through GitHub's site deployment plugin</name>
       <url>${project.version}</url>
     </site>
-    <snapshotRepository>
-      <id>sonatype-nexus-snapshots</id>
-      <name>Sonatype Nexus Shapshots</name>
-      <url>https://oss.sonatype.org/content/repositories/snapshots/</url>
-    </snapshotRepository>
-    <repository>
-      <id>sonatype-nexus-staging</id>
-      <url>https://oss.sonatype.org/service/local/staging/deploy/maven2/</url>
-    </repository>
   </distributionManagement>
 
 </project>
