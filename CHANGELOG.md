@@ -24,6 +24,7 @@
 - Tika 3.x no longer fails at runtime with `NoSuchMethodError` on Spark distributions that bundle an older `commons-io`. `commons-io` is now relocated in the fat jar.
 - PySpark `WriteGraphML` wrote the same stale weight and crawl date for every edge.
 - PySpark `ExtractPopularImages` ignored its `min_width` and `min_height` parameters.
+- Legacy Microsoft Office files (`.doc`, `.ppt`, `.pps`, `.xls`) were missing from `wordProcessorFiles()`, `presentationProgramFiles()`, and `spreadsheets()` when run from the fat jar. It kept only one copy of each `META-INF/services` file, so Tika lost its Office container detector and labelled them `application/x-tika-msoffice`. The fat jar now merges these files, and `TikaServicesIT` checks detection against it.
 
 **Dependency updates:**
 

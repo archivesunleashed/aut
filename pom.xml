@@ -100,9 +100,13 @@
             </goals>
             <configuration>
               <transformers>
-                <transformer implementation="org.apache.maven.plugins.shade.resource.AppendingTransformer">
-                  <resource>META-INF/services/org.apache.lucene.codecs.Codec</resource>
-                </transformer>
+                <!-- Merges every META-INF/services file instead of keeping only one copy of each,
+                     and applies the relocations below to the class names in them. Without it, Tika
+                     found only one of its detectors (BPListDetector), so legacy Office files
+                     (.doc, .ppt, .xls; OLE2) were detected as application/x-tika-msoffice and
+                     dropped by wordProcessorFiles(), presentationProgramFiles() and
+                     spreadsheets(). Covered by TikaServicesIT. -->
+                <transformer implementation="org.apache.maven.plugins.shade.resource.ServicesResourceTransformer"/>
               </transformers>
               <relocations>
                 <relocation>
