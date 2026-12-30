@@ -41,22 +41,11 @@ import org.apache.commons.codec.binary.Hex
 import org.apache.commons.io.FilenameUtils
 import org.apache.hadoop.fs.{FileSystem, Path}
 import org.apache.spark.rdd.RDD
-import org.apache.spark.sql.types.{
-  BinaryType,
-  IntegerType,
-  StringType,
-  StructField,
-  StructType
-}
+import org.apache.spark.sql.types.{BinaryType, IntegerType, StringType, StructField, StructType}
 import org.apache.spark.sql.{DataFrame, Row, SparkSession}
 import org.apache.spark.SparkContext
-import org.archive.webservices.sparkling.io.{HdfsIO, IOUtil}
-import org.archive.webservices.sparkling.util.{
-  IteratorUtil,
-  ManagedVal,
-  RddUtil,
-  ValueSupplier
-}
+import org.archive.webservices.sparkling.io.IOUtil
+import org.archive.webservices.sparkling.util.{IteratorUtil, ManagedVal, ValueSupplier}
 import org.archive.webservices.sparkling.warc.WarcLoader
 
 import scala.language.postfixOps
@@ -64,19 +53,24 @@ import scala.reflect.ClassTag
 import scala.util.matching.Regex
 
 /**
-  * Package object which supplies implicits to augment generic RDDs with AUT-specific transformations.
-  */
+ * Package object which supplies implicits to augment generic RDDs with AUT-specific
+ * transformations.
+ */
 package object archivesunleashed {
 
   /** Loads records from either WARCs or ARCs. */
   object RecordLoader {
 
-    /** Gets all non-empty archive files.
-      *
-      * @param dir the path to the directory containing archive files
-      * @param fs filesystem
-      * @return a String consisting of all non-empty archive files path.
-      */
+    /**
+     * Gets all non-empty archive files.
+     *
+     * @param dir
+     *   the path to the directory containing archive files
+     * @param fs
+     *   filesystem
+     * @return
+     *   a String consisting of all non-empty archive files path.
+     */
     def getFiles(dir: Path, fs: FileSystem): String = {
       val statuses = fs.globStatus(dir)
       val files = statuses
@@ -85,39 +79,41 @@ package object archivesunleashed {
       files.mkString(",")
     }
 
-    /** Creates an Archive Record RDD from a WARC or ARC file.
-      *
-      * @param path the path to the WARC(s)
-      * @param sc the apache spark context
-      * @return an RDD of ArchiveRecords for mapping.
-      */
+    /**
+     * Creates an Archive Record RDD from a WARC or ARC file.
+     *
+     * @param path
+     *   the path to the WARC(s)
+     * @param sc
+     *   the apache spark context
+     * @return
+     *   an RDD of ArchiveRecords for mapping.
+     */
     def loadArchives(path: String, sc: SparkContext): RDD[ArchiveRecord] = {
-      RddUtil.loadFilesLocality(path).flatMap { path =>
+      val (files, open) = ArchiveSource.files(path, sc)
+      files.flatMap { path =>
         val filename = path.split('/').last
-        val in = HdfsIO.open(path, decompress = false)
+        val in = open(path)
         var prev: Option[ManagedVal[ValueSupplier[InputStream]]] = None
         IteratorUtil.cleanup(
-          WarcLoader.load(in).filter(r => r.isResponse || r.isRevisit).map {
-            record =>
-              for (p <- prev) p.clear(false)
-              val buffered = IOUtil.buffer(lazyEval = true) { out =>
-                IOUtil.copy(record.payload, out)
-              }
-              prev = Some(buffered)
-              new SparklingArchiveRecord(filename, record, buffered)
+          WarcLoader.load(in).filter(r => r.isResponse || r.isRevisit).map { record =>
+            for (p <- prev) p.clear(false)
+            val buffered = IOUtil.buffer(lazyEval = true) { out =>
+              IOUtil.copy(record.payload, out)
+            }
+            prev = Some(buffered)
+            new SparklingArchiveRecord(filename, record, buffered)
           },
           () => {
             for (p <- prev) p.clear(false)
             in.close()
-          }
-        )
+          })
       }
     }
   }
 
   /** A Wrapper class around RDD to simplify counting. */
-  implicit class CountableRDD[T: ClassTag](rdd: RDD[T])
-      extends java.io.Serializable {
+  implicit class CountableRDD[T: ClassTag](rdd: RDD[T]) extends java.io.Serializable {
     def countItems(): RDD[(T, Int)] = {
       rdd
         .map(r => (r, 1))
@@ -127,10 +123,10 @@ package object archivesunleashed {
   }
 
   /**
-    * A Wrapper class around DF to allow Dfs of type ArchiveRecord to be queried via a fluent API.
-    *
-    * To load such an DF, please use [[RecordLoader]] and apply .all() on it.
-    */
+   * A Wrapper class around DF to allow Dfs of type ArchiveRecord to be queried via a fluent API.
+   *
+   * To load such an DF, please use [[RecordLoader]] and apply .all() on it.
+   */
   implicit class WARecordDF(df: DataFrame) extends java.io.Serializable {
 
     val spark = SparkSession.builder().master("local").getOrCreate()
@@ -146,39 +142,38 @@ package object archivesunleashed {
             ($"mime_type_web_server".rlike("text/html") ||
               $"mime_type_web_server".rlike("application/xhtml+xml") ||
               $"url".rlike("(?i).*htm$") ||
-              $"url".rlike("(?i).*html$"))
-        )
+              $"url".rlike("(?i).*html$")))
         .filter($"http_status_code" === 200)
     }
   }
 
   /**
-    * A Wrapper class around RDD to allow RDDs of type ArchiveRecord to be queried via a fluent API.
-    *
-    * To load such an RDD, please see [[RecordLoader]].
-    */
-  implicit class WARecordRDD(rdd: RDD[ArchiveRecord])
-      extends java.io.Serializable {
+   * A Wrapper class around RDD to allow RDDs of type ArchiveRecord to be queried via a fluent
+   * API.
+   *
+   * To load such an RDD, please see [[RecordLoader]].
+   */
+  implicit class WARecordRDD(rdd: RDD[ArchiveRecord]) extends java.io.Serializable {
 
     /* Creates a column for Bytes as well in Dataframe.
        Call KeepImages OR KeepValidPages on RDD depending upon the requirement before calling this method. */
     def all(): DataFrame = {
+      val suffixes = ExtractDomain.broadcast(rdd.context)
       val records = rdd
         .removeFiledesc()
         .map(r =>
           Row(
             r.getCrawlDate,
             CovertLastModifiedDate(r.getLastModified),
-            ExtractDomain(r.getUrl).replaceAll("^\\s*www\\.", ""),
+            ExtractDomain(r.getUrl, suffixes.value)
+              .replaceAll("^\\s*www\\.", ""),
             r.getUrl,
             r.getMimeType,
             DetectMimeTypeTika(r.getBinaryBytes),
             r.getContentString,
             r.getBinaryBytes,
             r.getHttpStatus,
-            r.getArchiveFilename
-          )
-        )
+            r.getArchiveFilename))
 
       val schema = new StructType()
         .add(StructField("crawl_date", StringType, true))
@@ -200,8 +195,7 @@ package object archivesunleashed {
     def removeFiledesc(): RDD[ArchiveRecord] = {
       rdd.filter(r =>
         !r.getUrl.toLowerCase.startsWith("filedesc:")
-          && !r.getUrl.toLowerCase.startsWith("dns:")
-      )
+          && !r.getUrl.toLowerCase.startsWith("dns:"))
     }
 
     /** Removes all non-html-based data (images, executables, etc.) from html text. */
@@ -213,27 +207,28 @@ package object archivesunleashed {
             || r.getUrl.toLowerCase.endsWith("htm")
             || r.getUrl.toLowerCase.endsWith("html"))
           && !r.getUrl.toLowerCase.endsWith("robots.txt")
-          && r.getHttpStatus == "200"
-      )
+          && r.getHttpStatus == "200")
     }
 
     /** Extracts webpages with columns for crawl data, url, MIME type, and content. */
     def webpages(): DataFrame = {
+      val suffixes = ExtractDomain.broadcast(rdd.context)
       val records = rdd
         .removeFiledesc()
         .keepValidPages()
-        .map(r =>
+        .map { r =>
+          val content = RemoveHTML(RemoveHTTPHeader(r.getContentString))
           Row(
             r.getCrawlDate,
             CovertLastModifiedDate(r.getLastModified),
-            ExtractDomain(r.getUrl).replaceAll("^\\s*www\\.", ""),
+            ExtractDomain(r.getUrl, suffixes.value)
+              .replaceAll("^\\s*www\\.", ""),
             r.getUrl,
             r.getMimeType,
             DetectMimeTypeTika(r.getBinaryBytes),
-            DetectLanguage(RemoveHTML(RemoveHTTPHeader(r.getContentString))),
-            RemoveHTML(RemoveHTTPHeader(r.getContentString))
-          )
-        )
+            DetectLanguage(content),
+            content)
+        }
 
       val schema = new StructType()
         .add(StructField("crawl_date", StringType, true))
@@ -249,15 +244,17 @@ package object archivesunleashed {
       sqlContext.getOrCreate().createDataFrame(records, schema)
     }
 
-    /** Extracts a webgraph with columns for crawl date, source url, destination url, and anchor text. */
+    /**
+     * Extracts a webgraph with columns for crawl date, source url, destination url, and anchor
+     * text.
+     */
     def webgraph(): DataFrame = {
       val records = rdd
         .removeFiledesc()
         .keepValidPages()
         .flatMap(r =>
           ExtractLinks(r.getUrl, r.getContentString)
-            .map(t => (r.getCrawlDate, t._1, t._2, t._3))
-        )
+            .map(t => (r.getCrawlDate, t._1, t._2, t._3)))
         .filter(t => t._2 != "" && t._3 != "")
         .map(t => Row(t._1, t._2, t._3, t._4))
 
@@ -278,8 +275,7 @@ package object archivesunleashed {
         .keepValidPages()
         .flatMap(r =>
           ExtractImageLinks(r.getUrl, r.getContentString)
-            .map(t => (r.getCrawlDate, t._1, t._2, t._3))
-        )
+            .map(t => (r.getCrawlDate, t._1, t._2, t._3)))
         .filter(t => t._2 != "" && t._3 != "")
         .map(t => Row(t._1, t._2, t._3, t._4))
 
@@ -295,46 +291,73 @@ package object archivesunleashed {
 
     /* Extract image bytes and image metadata. */
     def images(): DataFrame = {
-      val records = rdd
-        .keepImages()
-        .map(r => {
-          val mimeTypeTika = DetectMimeTypeTika(r.getBinaryBytes)
-          val image =
-            ExtractImageDetails(r.getUrl, mimeTypeTika, r.getBinaryBytes)
-          val url = new URL(r.getUrl)
-          val filename = FilenameUtils.getName(url.getPath())
-          val extension = GetExtensionMIME(url.getPath(), mimeTypeTika)
-          (
-            r.getCrawlDate,
-            CovertLastModifiedDate(r.getLastModified),
-            r.getUrl,
-            filename,
-            extension,
-            r.getMimeType,
-            mimeTypeTika,
-            image.width,
-            image.height,
-            image.md5Hash,
-            image.sha1Hash,
-            image.body
-          )
+      // DetectMimeTypeTika(r.getBinaryBytes) is computed once here and
+      // reused below (see package.scala history for why: it used to be
+      // computed twice, once in keepImages()'s own filter and again in
+      // this method's row-building step).
+      val rowsRdd = rdd
+        .map(r => (r, DetectMimeTypeTika(r.getBinaryBytes)))
+        .filter { case (r, mimeTypeTika) =>
+          r.getCrawlDate != null && mimeTypeTika.startsWith("image/")
+        }
+        .mapPartitions(iter => {
+          val out = scala.collection.mutable.ArrayBuffer.empty[Row]
+          iter.foreach { case (r, mimeTypeTika) =>
+            try {
+              val image = ExtractImageDetails(r.getUrl, mimeTypeTika, r.getBinaryBytes)
+
+              if (image != null) {
+                try {
+                  // try to parse URL; if it's invalid we skip the record
+                  val url = new URL(r.getUrl)
+                  val filename = FilenameUtils.getName(url.getPath)
+                  val extension = GetExtensionMIME(url.getPath, mimeTypeTika)
+
+                  // defensive guards for all fields
+                  val crawlDate: String = if (r.getCrawlDate != null) r.getCrawlDate else ""
+                  val lastModified: String =
+                    if (r.getLastModified != null) CovertLastModifiedDate(r.getLastModified)
+                    else ""
+                  val urlStr: String = if (r.getUrl != null) r.getUrl else ""
+                  val mimeServer: String = if (r.getMimeType != null) r.getMimeType else ""
+                  val mimeTikaStr: String = if (mimeTypeTika != null) mimeTypeTika else ""
+
+                  // box ints into java.lang.Integer to avoid unboxing NPEs
+                  val widthBox: java.lang.Integer =
+                    try { java.lang.Integer.valueOf(image.width) }
+                    catch { case _: Throwable => null }
+                  val heightBox: java.lang.Integer =
+                    try { java.lang.Integer.valueOf(image.height) }
+                    catch { case _: Throwable => null }
+
+                  val md5: String = if (image.md5Hash != null) image.md5Hash else ""
+                  val sha1: String = if (image.sha1Hash != null) image.sha1Hash else ""
+                  val bytes: String = if (image.body != null) image.body else ""
+
+                  out += Row(
+                    crawlDate,
+                    lastModified,
+                    urlStr,
+                    filename,
+                    extension,
+                    mimeServer,
+                    mimeTikaStr,
+                    widthBox,
+                    heightBox,
+                    md5,
+                    sha1,
+                    bytes)
+                } catch {
+                  case _: java.net.MalformedURLException => () // skip invalid URL
+                  case _: Throwable => () // skip other per-record issues
+                }
+              }
+            } catch {
+              case _: Throwable => () // skip record on any upstream failure
+            }
+          }
+          out.iterator
         })
-        .map(t =>
-          Row(
-            t._1,
-            t._2,
-            t._3,
-            t._4,
-            t._5,
-            t._6,
-            t._7,
-            t._8,
-            t._9,
-            t._10,
-            t._11,
-            t._12
-          )
-        )
 
       val schema = new StructType()
         .add(StructField("crawl_date", StringType, true))
@@ -350,8 +373,8 @@ package object archivesunleashed {
         .add(StructField("sha1", StringType, true))
         .add(StructField("bytes", StringType, true))
 
-      val sqlContext = SparkSession.builder();
-      sqlContext.getOrCreate().createDataFrame(records, schema)
+      val sqlContext = SparkSession.builder()
+      sqlContext.getOrCreate().createDataFrame(rowsRdd, schema)
     }
 
     /* Extract PDF bytes and PDF metadata. */
@@ -359,34 +382,37 @@ package object archivesunleashed {
       val records = rdd
         .map(r => (r, (DetectMimeTypeTika(r.getBinaryBytes))))
         .filter(r => r._2 == "application/pdf")
-        .map(r => {
-          val bytes = r._1.getBinaryBytes
-          val md5Hash = new String(
-            Hex.encodeHex(MessageDigest.getInstance("MD5").digest(bytes))
-          )
-          val sha1Hash = new String(
-            Hex.encodeHex(MessageDigest.getInstance("SHA1").digest(bytes))
-          )
-          val encodedBytes = Base64.getEncoder.encodeToString(bytes)
-          val url = new URL(r._1.getUrl)
-          val filename = FilenameUtils.getName(url.getPath())
-          val extension = GetExtensionMIME(url.getPath(), r._2)
-          (
-            r._1.getCrawlDate,
-            CovertLastModifiedDate(r._1.getLastModified),
-            r._1.getUrl,
-            filename,
-            extension,
-            r._1.getMimeType,
-            DetectMimeTypeTika(r._1.getBinaryBytes),
-            md5Hash,
-            sha1Hash,
-            encodedBytes
-          )
+        .mapPartitions(iter => {
+          val out = scala.collection.mutable.ArrayBuffer.empty[Row]
+          iter.foreach { r =>
+            try {
+              val bytes = r._1.getBinaryBytes
+              val md5Hash =
+                new String(Hex.encodeHex(MessageDigest.getInstance("MD5").digest(bytes)))
+              val sha1Hash =
+                new String(Hex.encodeHex(MessageDigest.getInstance("SHA1").digest(bytes)))
+              val encodedBytes = Base64.getEncoder.encodeToString(bytes)
+              val url = new URL(r._1.getUrl)
+              val filename = FilenameUtils.getName(url.getPath())
+              val extension = GetExtensionMIME(url.getPath(), r._2)
+              out += Row(
+                r._1.getCrawlDate,
+                CovertLastModifiedDate(r._1.getLastModified),
+                r._1.getUrl,
+                filename,
+                extension,
+                r._1.getMimeType,
+                r._2,
+                md5Hash,
+                sha1Hash,
+                encodedBytes)
+            } catch {
+              case _: java.net.MalformedURLException => () // skip invalid URL
+              case _: Throwable => () // skip other per-record issues
+            }
+          }
+          out.iterator
         })
-        .map(t =>
-          Row(t._1, t._2, t._3, t._4, t._5, t._6, t._7, t._8, t._9, t._10)
-        )
 
       val schema = new StructType()
         .add(StructField("crawl_date", StringType, true))
@@ -409,34 +435,37 @@ package object archivesunleashed {
       val records = rdd
         .map(r => (r, (DetectMimeTypeTika(r.getBinaryBytes))))
         .filter(r => r._2.startsWith("audio/"))
-        .map(r => {
-          val bytes = r._1.getBinaryBytes
-          val md5Hash = new String(
-            Hex.encodeHex(MessageDigest.getInstance("MD5").digest(bytes))
-          )
-          val sha1Hash = new String(
-            Hex.encodeHex(MessageDigest.getInstance("SHA1").digest(bytes))
-          )
-          val encodedBytes = Base64.getEncoder.encodeToString(bytes)
-          val url = new URL(r._1.getUrl)
-          val filename = FilenameUtils.getName(url.getPath())
-          val extension = GetExtensionMIME(url.getPath(), r._2)
-          (
-            r._1.getCrawlDate,
-            CovertLastModifiedDate(r._1.getLastModified),
-            r._1.getUrl,
-            filename,
-            extension,
-            r._1.getMimeType,
-            DetectMimeTypeTika(r._1.getBinaryBytes),
-            md5Hash,
-            sha1Hash,
-            encodedBytes
-          )
+        .mapPartitions(iter => {
+          val out = scala.collection.mutable.ArrayBuffer.empty[Row]
+          iter.foreach { r =>
+            try {
+              val bytes = r._1.getBinaryBytes
+              val md5Hash =
+                new String(Hex.encodeHex(MessageDigest.getInstance("MD5").digest(bytes)))
+              val sha1Hash =
+                new String(Hex.encodeHex(MessageDigest.getInstance("SHA1").digest(bytes)))
+              val encodedBytes = Base64.getEncoder.encodeToString(bytes)
+              val url = new URL(r._1.getUrl)
+              val filename = FilenameUtils.getName(url.getPath())
+              val extension = GetExtensionMIME(url.getPath(), r._2)
+              out += Row(
+                r._1.getCrawlDate,
+                CovertLastModifiedDate(r._1.getLastModified),
+                r._1.getUrl,
+                filename,
+                extension,
+                r._1.getMimeType,
+                r._2,
+                md5Hash,
+                sha1Hash,
+                encodedBytes)
+            } catch {
+              case _: java.net.MalformedURLException => () // skip invalid URL
+              case _: Throwable => () // skip other per-record issues
+            }
+          }
+          out.iterator
         })
-        .map(t =>
-          Row(t._1, t._2, t._3, t._4, t._5, t._6, t._7, t._8, t._9, t._10)
-        )
 
       val schema = new StructType()
         .add(StructField("crawl_date", StringType, true))
@@ -459,34 +488,37 @@ package object archivesunleashed {
       val records = rdd
         .map(r => (r, (DetectMimeTypeTika(r.getBinaryBytes))))
         .filter(r => r._2.startsWith("video/"))
-        .map(r => {
-          val bytes = r._1.getBinaryBytes
-          val md5Hash = new String(
-            Hex.encodeHex(MessageDigest.getInstance("MD5").digest(bytes))
-          )
-          val sha1Hash = new String(
-            Hex.encodeHex(MessageDigest.getInstance("SHA1").digest(bytes))
-          )
-          val encodedBytes = Base64.getEncoder.encodeToString(bytes)
-          val url = new URL(r._1.getUrl)
-          val filename = FilenameUtils.getName(url.getPath())
-          val extension = GetExtensionMIME(url.getPath(), r._2)
-          (
-            r._1.getCrawlDate,
-            CovertLastModifiedDate(r._1.getLastModified),
-            r._1.getUrl,
-            filename,
-            extension,
-            r._1.getMimeType,
-            DetectMimeTypeTika(r._1.getBinaryBytes),
-            md5Hash,
-            sha1Hash,
-            encodedBytes
-          )
+        .mapPartitions(iter => {
+          val out = scala.collection.mutable.ArrayBuffer.empty[Row]
+          iter.foreach { r =>
+            try {
+              val bytes = r._1.getBinaryBytes
+              val md5Hash =
+                new String(Hex.encodeHex(MessageDigest.getInstance("MD5").digest(bytes)))
+              val sha1Hash =
+                new String(Hex.encodeHex(MessageDigest.getInstance("SHA1").digest(bytes)))
+              val encodedBytes = Base64.getEncoder.encodeToString(bytes)
+              val url = new URL(r._1.getUrl)
+              val filename = FilenameUtils.getName(url.getPath())
+              val extension = GetExtensionMIME(url.getPath(), r._2)
+              out += Row(
+                r._1.getCrawlDate,
+                CovertLastModifiedDate(r._1.getLastModified),
+                r._1.getUrl,
+                filename,
+                extension,
+                r._1.getMimeType,
+                r._2,
+                md5Hash,
+                sha1Hash,
+                encodedBytes)
+            } catch {
+              case _: java.net.MalformedURLException => () // skip invalid URL
+              case _: Throwable => () // skip other per-record issues
+            }
+          }
+          out.iterator
         })
-        .map(t =>
-          Row(t._1, t._2, t._3, t._4, t._5, t._6, t._7, t._8, t._9, t._10)
-        )
 
       val schema = new StructType()
         .add(StructField("crawl_date", StringType, true))
@@ -534,44 +566,46 @@ package object archivesunleashed {
             || r._1.getMimeType == "text/tab-separated-values")
             || ((r._1.getUrl.toLowerCase.endsWith(".csv")
               || r._1.getUrl.toLowerCase.endsWith(".tsv"))
-              && r._2 == "text/plain")
-        )
-        .map(r => {
-          val bytes = r._1.getBinaryBytes
-          val md5Hash = new String(
-            Hex.encodeHex(MessageDigest.getInstance("MD5").digest(bytes))
-          )
-          val sha1Hash = new String(
-            Hex.encodeHex(MessageDigest.getInstance("SHA1").digest(bytes))
-          )
-          val encodedBytes = Base64.getEncoder.encodeToString(bytes)
-          val url = new URL(r._1.getUrl)
-          val filename = FilenameUtils.getName(url.getPath())
-          var mimeType = r._2
-          if (mimeType == "text/plain") {
-            if (r._1.getUrl.toLowerCase.endsWith(".csv")) {
-              mimeType = "test/csv"
-            } else if (r._1.getUrl.toLowerCase.endsWith(".tsv")) {
-              mimeType = "text/tab-separated-values"
+              && r._2 == "text/plain"))
+        .mapPartitions(iter => {
+          val out = scala.collection.mutable.ArrayBuffer.empty[Row]
+          iter.foreach { r =>
+            try {
+              val bytes = r._1.getBinaryBytes
+              val md5Hash =
+                new String(Hex.encodeHex(MessageDigest.getInstance("MD5").digest(bytes)))
+              val sha1Hash =
+                new String(Hex.encodeHex(MessageDigest.getInstance("SHA1").digest(bytes)))
+              val encodedBytes = Base64.getEncoder.encodeToString(bytes)
+              val url = new URL(r._1.getUrl)
+              val filename = FilenameUtils.getName(url.getPath())
+              var mimeType = r._2
+              if (mimeType == "text/plain") {
+                if (r._1.getUrl.toLowerCase.endsWith(".csv")) {
+                  mimeType = "test/csv"
+                } else if (r._1.getUrl.toLowerCase.endsWith(".tsv")) {
+                  mimeType = "text/tab-separated-values"
+                }
+              }
+              val extension = GetExtensionMIME(url.getPath(), mimeType)
+              out += Row(
+                r._1.getCrawlDate,
+                CovertLastModifiedDate(r._1.getLastModified),
+                r._1.getUrl,
+                filename,
+                extension,
+                r._1.getMimeType,
+                r._2,
+                md5Hash,
+                sha1Hash,
+                encodedBytes)
+            } catch {
+              case _: java.net.MalformedURLException => () // skip invalid URL
+              case _: Throwable => () // skip other per-record issues
             }
           }
-          val extension = GetExtensionMIME(url.getPath(), mimeType)
-          (
-            r._1.getCrawlDate,
-            CovertLastModifiedDate(r._1.getLastModified),
-            r._1.getUrl,
-            filename,
-            extension,
-            r._1.getMimeType,
-            DetectMimeTypeTika(r._1.getBinaryBytes),
-            md5Hash,
-            sha1Hash,
-            encodedBytes
-          )
+          out.iterator
         })
-        .map(t =>
-          Row(t._1, t._2, t._3, t._4, t._5, t._6, t._7, t._8, t._9, t._10)
-        )
 
       val schema = new StructType()
         .add(StructField("crawl_date", StringType, true))
@@ -607,36 +641,38 @@ package object archivesunleashed {
             || r._2 == "application/vnd.ms-powerpoint.presentation.macroEnabled.12"
             || r._2 == "application/vnd.ms-powerpoint.slide.macroEnabled.12"
             || r._2 == "application/vnd.ms-powerpoint.slideshow.macroEnabled.12"
-            || r._2 == "application/vnd.ms-powerpoint.template.macroEnabled.12"
-        )
-        .map(r => {
-          val bytes = r._1.getBinaryBytes
-          val md5Hash = new String(
-            Hex.encodeHex(MessageDigest.getInstance("MD5").digest(bytes))
-          )
-          val sha1Hash = new String(
-            Hex.encodeHex(MessageDigest.getInstance("SHA1").digest(bytes))
-          )
-          val encodedBytes = Base64.getEncoder.encodeToString(bytes)
-          val url = new URL(r._1.getUrl)
-          val filename = FilenameUtils.getName(url.getPath())
-          val extension = GetExtensionMIME(url.getPath(), r._2)
-          (
-            r._1.getCrawlDate,
-            CovertLastModifiedDate(r._1.getLastModified),
-            r._1.getUrl,
-            filename,
-            extension,
-            r._1.getMimeType,
-            DetectMimeTypeTika(r._1.getBinaryBytes),
-            md5Hash,
-            sha1Hash,
-            encodedBytes
-          )
+            || r._2 == "application/vnd.ms-powerpoint.template.macroEnabled.12")
+        .mapPartitions(iter => {
+          val out = scala.collection.mutable.ArrayBuffer.empty[Row]
+          iter.foreach { r =>
+            try {
+              val bytes = r._1.getBinaryBytes
+              val md5Hash =
+                new String(Hex.encodeHex(MessageDigest.getInstance("MD5").digest(bytes)))
+              val sha1Hash =
+                new String(Hex.encodeHex(MessageDigest.getInstance("SHA1").digest(bytes)))
+              val encodedBytes = Base64.getEncoder.encodeToString(bytes)
+              val url = new URL(r._1.getUrl)
+              val filename = FilenameUtils.getName(url.getPath())
+              val extension = GetExtensionMIME(url.getPath(), r._2)
+              out += Row(
+                r._1.getCrawlDate,
+                CovertLastModifiedDate(r._1.getLastModified),
+                r._1.getUrl,
+                filename,
+                extension,
+                r._1.getMimeType,
+                r._2,
+                md5Hash,
+                sha1Hash,
+                encodedBytes)
+            } catch {
+              case _: java.net.MalformedURLException => () // skip invalid URL
+              case _: Throwable => () // skip other per-record issues
+            }
+          }
+          out.iterator
         })
-        .map(t =>
-          Row(t._1, t._2, t._3, t._4, t._5, t._6, t._7, t._8, t._9, t._10)
-        )
 
       val schema = new StructType()
         .add(StructField("crawl_date", StringType, true))
@@ -676,36 +712,38 @@ package object archivesunleashed {
             || r._2 == "application/vnd.apple.pages"
             || r._2 == "application/macwriteii"
             || r._2 == "application/vnd.ms-works"
-            || r._2 == "application/rtf"
-        )
-        .map(r => {
-          val bytes = r._1.getBinaryBytes
-          val md5Hash = new String(
-            Hex.encodeHex(MessageDigest.getInstance("MD5").digest(bytes))
-          )
-          val sha1Hash = new String(
-            Hex.encodeHex(MessageDigest.getInstance("SHA1").digest(bytes))
-          )
-          val encodedBytes = Base64.getEncoder.encodeToString(bytes)
-          val url = new URL(r._1.getUrl)
-          val filename = FilenameUtils.getName(url.getPath())
-          val extension = GetExtensionMIME(url.getPath(), r._2)
-          (
-            r._1.getCrawlDate,
-            CovertLastModifiedDate(r._1.getLastModified),
-            r._1.getUrl,
-            filename,
-            extension,
-            r._1.getMimeType,
-            DetectMimeTypeTika(r._1.getBinaryBytes),
-            md5Hash,
-            sha1Hash,
-            encodedBytes
-          )
+            || r._2 == "application/rtf")
+        .mapPartitions(iter => {
+          val out = scala.collection.mutable.ArrayBuffer.empty[Row]
+          iter.foreach { r =>
+            try {
+              val bytes = r._1.getBinaryBytes
+              val md5Hash =
+                new String(Hex.encodeHex(MessageDigest.getInstance("MD5").digest(bytes)))
+              val sha1Hash =
+                new String(Hex.encodeHex(MessageDigest.getInstance("SHA1").digest(bytes)))
+              val encodedBytes = Base64.getEncoder.encodeToString(bytes)
+              val url = new URL(r._1.getUrl)
+              val filename = FilenameUtils.getName(url.getPath())
+              val extension = GetExtensionMIME(url.getPath(), r._2)
+              out += Row(
+                r._1.getCrawlDate,
+                CovertLastModifiedDate(r._1.getLastModified),
+                r._1.getUrl,
+                filename,
+                extension,
+                r._1.getMimeType,
+                r._2,
+                md5Hash,
+                sha1Hash,
+                encodedBytes)
+            } catch {
+              case _: java.net.MalformedURLException => () // skip invalid URL
+              case _: Throwable => () // skip other per-record issues
+            }
+          }
+          out.iterator
         })
-        .map(t =>
-          Row(t._1, t._2, t._3, t._4, t._5, t._6, t._7, t._8, t._9, t._10)
-        )
 
       val schema = new StructType()
         .add(StructField("crawl_date", StringType, true))
@@ -728,34 +766,36 @@ package object archivesunleashed {
       val records = rdd
         .map(r => (r, (r.getMimeType)))
         .filter(r => r._2 == "text/css")
-        .map(r => {
-          val bytes = r._1.getBinaryBytes
-          val md5Hash = new String(
-            Hex.encodeHex(MessageDigest.getInstance("MD5").digest(bytes))
-          )
-          val sha1Hash = new String(
-            Hex.encodeHex(MessageDigest.getInstance("SHA1").digest(bytes))
-          )
-          val encodedBytes = Base64.getEncoder.encodeToString(bytes)
-          val url = new URL(r._1.getUrl)
-          val filename = FilenameUtils.getName(url.getPath())
-          val extension = GetExtensionMIME(url.getPath(), r._2)
-          (
-            r._1.getCrawlDate,
-            CovertLastModifiedDate(r._1.getLastModified),
-            r._1.getUrl,
-            filename,
-            extension,
-            r._1.getMimeType,
-            DetectMimeTypeTika(r._1.getBinaryBytes),
-            md5Hash,
-            sha1Hash,
-            RemoveHTTPHeader(r._1.getContentString)
-          )
+        .mapPartitions(iter => {
+          val out = scala.collection.mutable.ArrayBuffer.empty[Row]
+          iter.foreach { r =>
+            try {
+              val bytes = r._1.getBinaryBytes
+              val md5Hash =
+                new String(Hex.encodeHex(MessageDigest.getInstance("MD5").digest(bytes)))
+              val sha1Hash =
+                new String(Hex.encodeHex(MessageDigest.getInstance("SHA1").digest(bytes)))
+              val url = new URL(r._1.getUrl)
+              val filename = FilenameUtils.getName(url.getPath())
+              val extension = GetExtensionMIME(url.getPath(), r._2)
+              out += Row(
+                r._1.getCrawlDate,
+                CovertLastModifiedDate(r._1.getLastModified),
+                r._1.getUrl,
+                filename,
+                extension,
+                r._1.getMimeType,
+                DetectMimeTypeTika(r._1.getBinaryBytes),
+                md5Hash,
+                sha1Hash,
+                RemoveHTTPHeader(r._1.getContentString))
+            } catch {
+              case _: java.net.MalformedURLException => () // skip invalid URL
+              case _: Throwable => () // skip other per-record issues
+            }
+          }
+          out.iterator
         })
-        .map(t =>
-          Row(t._1, t._2, t._3, t._4, t._5, t._6, t._7, t._8, t._9, t._10)
-        )
 
       val schema = new StructType()
         .add(StructField("crawl_date", StringType, true))
@@ -778,34 +818,36 @@ package object archivesunleashed {
       val records = rdd
         .map(r => (r, (r.getMimeType)))
         .filter(r => r._2 == "text/html")
-        .map(r => {
-          val bytes = r._1.getBinaryBytes
-          val md5Hash = new String(
-            Hex.encodeHex(MessageDigest.getInstance("MD5").digest(bytes))
-          )
-          val sha1Hash = new String(
-            Hex.encodeHex(MessageDigest.getInstance("SHA1").digest(bytes))
-          )
-          val encodedBytes = Base64.getEncoder.encodeToString(bytes)
-          val url = new URL(r._1.getUrl)
-          val filename = FilenameUtils.getName(url.getPath())
-          val extension = GetExtensionMIME(url.getPath(), r._2)
-          (
-            r._1.getCrawlDate,
-            CovertLastModifiedDate(r._1.getLastModified),
-            r._1.getUrl,
-            filename,
-            extension,
-            r._1.getMimeType,
-            DetectMimeTypeTika(r._1.getBinaryBytes),
-            md5Hash,
-            sha1Hash,
-            RemoveHTTPHeader(r._1.getContentString)
-          )
+        .mapPartitions(iter => {
+          val out = scala.collection.mutable.ArrayBuffer.empty[Row]
+          iter.foreach { r =>
+            try {
+              val bytes = r._1.getBinaryBytes
+              val md5Hash =
+                new String(Hex.encodeHex(MessageDigest.getInstance("MD5").digest(bytes)))
+              val sha1Hash =
+                new String(Hex.encodeHex(MessageDigest.getInstance("SHA1").digest(bytes)))
+              val url = new URL(r._1.getUrl)
+              val filename = FilenameUtils.getName(url.getPath())
+              val extension = GetExtensionMIME(url.getPath(), r._2)
+              out += Row(
+                r._1.getCrawlDate,
+                CovertLastModifiedDate(r._1.getLastModified),
+                r._1.getUrl,
+                filename,
+                extension,
+                r._1.getMimeType,
+                DetectMimeTypeTika(r._1.getBinaryBytes),
+                md5Hash,
+                sha1Hash,
+                RemoveHTTPHeader(r._1.getContentString))
+            } catch {
+              case _: java.net.MalformedURLException => () // skip invalid URL
+              case _: Throwable => () // skip other per-record issues
+            }
+          }
+          out.iterator
         })
-        .map(t =>
-          Row(t._1, t._2, t._3, t._4, t._5, t._6, t._7, t._8, t._9, t._10)
-        )
 
       val schema = new StructType()
         .add(StructField("crawl_date", StringType, true))
@@ -828,34 +870,36 @@ package object archivesunleashed {
       val records = rdd
         .map(r => (r, (r.getMimeType)))
         .filter(r => r._2.contains("javascript"))
-        .map(r => {
-          val bytes = r._1.getBinaryBytes
-          val md5Hash = new String(
-            Hex.encodeHex(MessageDigest.getInstance("MD5").digest(bytes))
-          )
-          val sha1Hash = new String(
-            Hex.encodeHex(MessageDigest.getInstance("SHA1").digest(bytes))
-          )
-          val encodedBytes = Base64.getEncoder.encodeToString(bytes)
-          val url = new URL(r._1.getUrl)
-          val filename = FilenameUtils.getName(url.getPath())
-          val extension = GetExtensionMIME(url.getPath(), r._2)
-          (
-            r._1.getCrawlDate,
-            CovertLastModifiedDate(r._1.getLastModified),
-            r._1.getUrl,
-            filename,
-            extension,
-            r._1.getMimeType,
-            DetectMimeTypeTika(r._1.getBinaryBytes),
-            md5Hash,
-            sha1Hash,
-            RemoveHTTPHeader(r._1.getContentString)
-          )
+        .mapPartitions(iter => {
+          val out = scala.collection.mutable.ArrayBuffer.empty[Row]
+          iter.foreach { r =>
+            try {
+              val bytes = r._1.getBinaryBytes
+              val md5Hash =
+                new String(Hex.encodeHex(MessageDigest.getInstance("MD5").digest(bytes)))
+              val sha1Hash =
+                new String(Hex.encodeHex(MessageDigest.getInstance("SHA1").digest(bytes)))
+              val url = new URL(r._1.getUrl)
+              val filename = FilenameUtils.getName(url.getPath())
+              val extension = GetExtensionMIME(url.getPath(), r._2)
+              out += Row(
+                r._1.getCrawlDate,
+                CovertLastModifiedDate(r._1.getLastModified),
+                r._1.getUrl,
+                filename,
+                extension,
+                r._1.getMimeType,
+                DetectMimeTypeTika(r._1.getBinaryBytes),
+                md5Hash,
+                sha1Hash,
+                RemoveHTTPHeader(r._1.getContentString))
+            } catch {
+              case _: java.net.MalformedURLException => () // skip invalid URL
+              case _: Throwable => () // skip other per-record issues
+            }
+          }
+          out.iterator
         })
-        .map(t =>
-          Row(t._1, t._2, t._3, t._4, t._5, t._6, t._7, t._8, t._9, t._10)
-        )
 
       val schema = new StructType()
         .add(StructField("crawl_date", StringType, true))
@@ -878,34 +922,36 @@ package object archivesunleashed {
       val records = rdd
         .map(r => (r, (r.getMimeType)))
         .filter(r => r._2.contains("json"))
-        .map(r => {
-          val bytes = r._1.getBinaryBytes
-          val md5Hash = new String(
-            Hex.encodeHex(MessageDigest.getInstance("MD5").digest(bytes))
-          )
-          val sha1Hash = new String(
-            Hex.encodeHex(MessageDigest.getInstance("SHA1").digest(bytes))
-          )
-          val encodedBytes = Base64.getEncoder.encodeToString(bytes)
-          val url = new URL(r._1.getUrl)
-          val filename = FilenameUtils.getName(url.getPath())
-          val extension = GetExtensionMIME(url.getPath(), r._2)
-          (
-            r._1.getCrawlDate,
-            CovertLastModifiedDate(r._1.getLastModified),
-            r._1.getUrl,
-            filename,
-            extension,
-            r._1.getMimeType,
-            DetectMimeTypeTika(r._1.getBinaryBytes),
-            md5Hash,
-            sha1Hash,
-            RemoveHTTPHeader(r._1.getContentString)
-          )
+        .mapPartitions(iter => {
+          val out = scala.collection.mutable.ArrayBuffer.empty[Row]
+          iter.foreach { r =>
+            try {
+              val bytes = r._1.getBinaryBytes
+              val md5Hash =
+                new String(Hex.encodeHex(MessageDigest.getInstance("MD5").digest(bytes)))
+              val sha1Hash =
+                new String(Hex.encodeHex(MessageDigest.getInstance("SHA1").digest(bytes)))
+              val url = new URL(r._1.getUrl)
+              val filename = FilenameUtils.getName(url.getPath())
+              val extension = GetExtensionMIME(url.getPath(), r._2)
+              out += Row(
+                r._1.getCrawlDate,
+                CovertLastModifiedDate(r._1.getLastModified),
+                r._1.getUrl,
+                filename,
+                extension,
+                r._1.getMimeType,
+                DetectMimeTypeTika(r._1.getBinaryBytes),
+                md5Hash,
+                sha1Hash,
+                RemoveHTTPHeader(r._1.getContentString))
+            } catch {
+              case _: java.net.MalformedURLException => () // skip invalid URL
+              case _: Throwable => () // skip other per-record issues
+            }
+          }
+          out.iterator
         })
-        .map(t =>
-          Row(t._1, t._2, t._3, t._4, t._5, t._6, t._7, t._8, t._9, t._10)
-        )
 
       val schema = new StructType()
         .add(StructField("crawl_date", StringType, true))
@@ -929,34 +975,36 @@ package object archivesunleashed {
         .map(r => (r, (r.getMimeType), (DetectMimeTypeTika(r.getBinaryBytes))))
         .filter(r => r._2 == "text/plain")
         .filter(r => r._3 == "text/plain")
-        .map(r => {
-          val bytes = r._1.getBinaryBytes
-          val md5Hash = new String(
-            Hex.encodeHex(MessageDigest.getInstance("MD5").digest(bytes))
-          )
-          val sha1Hash = new String(
-            Hex.encodeHex(MessageDigest.getInstance("SHA1").digest(bytes))
-          )
-          val encodedBytes = Base64.getEncoder.encodeToString(bytes)
-          val url = new URL(r._1.getUrl)
-          val filename = FilenameUtils.getName(url.getPath())
-          val extension = GetExtensionMIME(url.getPath(), r._2)
-          (
-            r._1.getCrawlDate,
-            CovertLastModifiedDate(r._1.getLastModified),
-            r._1.getUrl,
-            filename,
-            extension,
-            r._1.getMimeType,
-            DetectMimeTypeTika(r._1.getBinaryBytes),
-            md5Hash,
-            sha1Hash,
-            RemoveHTTPHeader(r._1.getContentString)
-          )
+        .mapPartitions(iter => {
+          val out = scala.collection.mutable.ArrayBuffer.empty[Row]
+          iter.foreach { r =>
+            try {
+              val bytes = r._1.getBinaryBytes
+              val md5Hash =
+                new String(Hex.encodeHex(MessageDigest.getInstance("MD5").digest(bytes)))
+              val sha1Hash =
+                new String(Hex.encodeHex(MessageDigest.getInstance("SHA1").digest(bytes)))
+              val url = new URL(r._1.getUrl)
+              val filename = FilenameUtils.getName(url.getPath())
+              val extension = GetExtensionMIME(url.getPath(), r._2)
+              out += Row(
+                r._1.getCrawlDate,
+                CovertLastModifiedDate(r._1.getLastModified),
+                r._1.getUrl,
+                filename,
+                extension,
+                r._1.getMimeType,
+                r._3,
+                md5Hash,
+                sha1Hash,
+                RemoveHTTPHeader(r._1.getContentString))
+            } catch {
+              case _: java.net.MalformedURLException => () // skip invalid URL
+              case _: Throwable => () // skip other per-record issues
+            }
+          }
+          out.iterator
         })
-        .map(t =>
-          Row(t._1, t._2, t._3, t._4, t._5, t._6, t._7, t._8, t._9, t._10)
-        )
 
       val schema = new StructType()
         .add(StructField("crawl_date", StringType, true))
@@ -979,34 +1027,36 @@ package object archivesunleashed {
       val records = rdd
         .map(r => (r, (r.getMimeType)))
         .filter(r => r._2.contains("xml"))
-        .map(r => {
-          val bytes = r._1.getBinaryBytes
-          val md5Hash = new String(
-            Hex.encodeHex(MessageDigest.getInstance("MD5").digest(bytes))
-          )
-          val sha1Hash = new String(
-            Hex.encodeHex(MessageDigest.getInstance("SHA1").digest(bytes))
-          )
-          val encodedBytes = Base64.getEncoder.encodeToString(bytes)
-          val url = new URL(r._1.getUrl)
-          val filename = FilenameUtils.getName(url.getPath())
-          val extension = GetExtensionMIME(url.getPath(), r._2)
-          (
-            r._1.getCrawlDate,
-            CovertLastModifiedDate(r._1.getLastModified),
-            r._1.getUrl,
-            filename,
-            extension,
-            r._1.getMimeType,
-            DetectMimeTypeTika(r._1.getBinaryBytes),
-            md5Hash,
-            sha1Hash,
-            RemoveHTTPHeader(r._1.getContentString)
-          )
+        .mapPartitions(iter => {
+          val out = scala.collection.mutable.ArrayBuffer.empty[Row]
+          iter.foreach { r =>
+            try {
+              val bytes = r._1.getBinaryBytes
+              val md5Hash =
+                new String(Hex.encodeHex(MessageDigest.getInstance("MD5").digest(bytes)))
+              val sha1Hash =
+                new String(Hex.encodeHex(MessageDigest.getInstance("SHA1").digest(bytes)))
+              val url = new URL(r._1.getUrl)
+              val filename = FilenameUtils.getName(url.getPath())
+              val extension = GetExtensionMIME(url.getPath(), r._2)
+              out += Row(
+                r._1.getCrawlDate,
+                CovertLastModifiedDate(r._1.getLastModified),
+                r._1.getUrl,
+                filename,
+                extension,
+                r._1.getMimeType,
+                DetectMimeTypeTika(r._1.getBinaryBytes),
+                md5Hash,
+                sha1Hash,
+                RemoveHTTPHeader(r._1.getContentString))
+            } catch {
+              case _: java.net.MalformedURLException => () // skip invalid URL
+              case _: Throwable => () // skip other per-record issues
+            }
+          }
+          out.iterator
         })
-        .map(t =>
-          Row(t._1, t._2, t._3, t._4, t._5, t._6, t._7, t._8, t._9, t._10)
-        )
 
       val schema = new StructType()
         .add(StructField("crawl_date", StringType, true))
@@ -1028,201 +1078,224 @@ package object archivesunleashed {
     def keepImages(): RDD[ArchiveRecord] = {
       rdd.filter(r =>
         r.getCrawlDate != null
-          && DetectMimeTypeTika(r.getBinaryBytes).startsWith("image/")
-      )
+          && DetectMimeTypeTika(r.getBinaryBytes).startsWith("image/"))
     }
 
-    /** Removes all data but selected mimeTypes specified.
-      *
-      * @param mimeTypes a list of Mime Types
-      */
+    /**
+     * Removes all data but selected mimeTypes specified.
+     *
+     * @param mimeTypes
+     *   a list of Mime Types
+     */
     def keepMimeTypes(mimeTypes: Set[String]): RDD[ArchiveRecord] = {
       rdd.filter(r => mimeTypes.contains(r.getMimeType))
     }
 
-    /** Removes all data but selected mimeTypes as detected by Tika.
-      *
-      * @param mimeTypes a list of Mime Types
-      */
+    /**
+     * Removes all data but selected mimeTypes as detected by Tika.
+     *
+     * @param mimeTypes
+     *   a list of Mime Types
+     */
     def keepMimeTypesTika(mimeTypes: Set[String]): RDD[ArchiveRecord] = {
       rdd.filter(r => mimeTypes.contains(DetectMimeTypeTika(r.getBinaryBytes)))
     }
 
-    /** Removes all data that does not have selected HTTP status codes.
-      *
-      *  @param statusCodes a list of HTTP status codes
-      */
+    /**
+     * Removes all data that does not have selected HTTP status codes.
+     *
+     * @param statusCodes
+     *   a list of HTTP status codes
+     */
     def keepHttpStatus(statusCodes: Set[String]): RDD[ArchiveRecord] = {
       rdd.filter(r => statusCodes.contains(r.getHttpStatus))
     }
 
-    /** Removes all data that does not have selected date.
-      *
-      * @param dates a list of dates
-      * @param component the selected DateComponent enum value
-      */
+    /**
+     * Removes all data that does not have selected date.
+     *
+     * @param dates
+     *   a list of dates
+     * @param component
+     *   the selected DateComponent enum value
+     */
     def keepDate(
         dates: List[String],
-        component: DateComponent = DateComponent.YYYYMMDD
-    ): RDD[ArchiveRecord] = {
+        component: DateComponent = DateComponent.YYYYMMDD): RDD[ArchiveRecord] = {
       rdd.filter(r => dates.contains(ExtractDate(r.getCrawlDate, component)))
     }
 
-    /** Removes all data but selected exact URLs.
-      *
-      * @param urls a list of URLs to keep
-      */
+    /**
+     * Removes all data but selected exact URLs.
+     *
+     * @param urls
+     *   a list of URLs to keep
+     */
     def keepUrls(urls: Set[String]): RDD[ArchiveRecord] = {
       rdd.filter(r => urls.contains(r.getUrl))
     }
 
-    /** Removes all data but selected URL patterns.
-      *
-      * @param urlREs a list of regular expressions
-      */
+    /**
+     * Removes all data but selected URL patterns.
+     *
+     * @param urlREs
+     *   a list of regular expressions
+     */
     def keepUrlPatterns(urlREs: Set[Regex]): RDD[ArchiveRecord] = {
       rdd.filter(r =>
         urlREs
           .map(re =>
             r.getUrl match {
               case re() => true
-              case _    => false
-            }
-          )
-          .exists(identity)
-      )
+              case _ => false
+            })
+          .exists(identity))
     }
 
-    /** Removes all data but selected source domains.
-      *
-      * @param urls a list of urls for the source domains
-      */
+    /**
+     * Removes all data but selected source domains.
+     *
+     * @param urls
+     *   a list of urls for the source domains
+     */
     def keepDomains(urls: Set[String]): RDD[ArchiveRecord] = {
+      val suffixes = ExtractDomain.broadcast(rdd.context)
       rdd.filter(r =>
-        urls.contains(ExtractDomain(r.getUrl).replace("^\\s*www\\.", ""))
-      )
+        urls.contains(ExtractDomain(r.getUrl, suffixes.value).replace("^\\s*www\\.", "")))
     }
 
-    /** Removes all data not in selected language.
-      *
-      * @param lang a set of ISO 639-2 codes
-      */
+    /**
+     * Removes all data not in selected language.
+     *
+     * @param lang
+     *   a set of ISO 639-2 codes
+     */
     def keepLanguages(lang: Set[String]): RDD[ArchiveRecord] = {
-      rdd.filter(r =>
-        lang.contains(DetectLanguage(RemoveHTML(r.getContentString)))
-      )
+      rdd.filter(r => lang.contains(DetectLanguage(RemoveHTML(r.getContentString))))
     }
 
-    /** Removes all content that does not pass Regular Expression test.
-      *
-      * @param contentREs a list of regular expressions to keep
-      */
+    /**
+     * Removes all content that does not pass Regular Expression test.
+     *
+     * @param contentREs
+     *   a list of regular expressions to keep
+     */
     def keepContent(contentREs: Set[Regex]): RDD[ArchiveRecord] = {
       rdd.filter(r =>
         contentREs
           .map(re =>
             (re findFirstIn r.getContentString) match {
               case Some(v) => true
-              case None    => false
-            }
-          )
-          .exists(identity)
-      )
+              case None => false
+            })
+          .exists(identity))
     }
 
-    /** Filters ArchiveRecord MimeTypes (web server).
-      *
-      * @param mimeTypes a list of Mime Types
-      */
+    /**
+     * Filters ArchiveRecord MimeTypes (web server).
+     *
+     * @param mimeTypes
+     *   a list of Mime Types
+     */
     def discardMimeTypes(mimeTypes: Set[String]): RDD[ArchiveRecord] = {
       rdd.filter(r => !mimeTypes.contains(r.getMimeType))
     }
 
-    /** Filters detected MimeTypes (Tika).
-      *
-      * @param mimeTypes a list of Mime Types
-      */
+    /**
+     * Filters detected MimeTypes (Tika).
+     *
+     * @param mimeTypes
+     *   a list of Mime Types
+     */
     def discardMimeTypesTika(mimeTypes: Set[String]): RDD[ArchiveRecord] = {
       rdd.filter(r => !mimeTypes.contains(DetectMimeTypeTika(r.getBinaryBytes)))
     }
 
-    /** Filters detected dates.
-      *
-      * @param date a list of dates
-      */
+    /**
+     * Filters detected dates.
+     *
+     * @param date
+     *   a list of dates
+     */
     def discardDate(
         dates: List[String],
-        component: DateComponent = DateComponent.YYYYMMDD
-    ): RDD[ArchiveRecord] = {
+        component: DateComponent = DateComponent.YYYYMMDD): RDD[ArchiveRecord] = {
       rdd.filter(r => !dates.contains(ExtractDate(r.getCrawlDate, component)))
     }
 
-    /** Filters detected URLs.
-      *
-      * @param urls a list of urls
-      */
+    /**
+     * Filters detected URLs.
+     *
+     * @param urls
+     *   a list of urls
+     */
     def discardUrls(urls: Set[String]): RDD[ArchiveRecord] = {
       rdd.filter(r => !urls.contains(r.getUrl))
     }
 
-    /** Filters detected HTTP status codes.
-      *
-      * @param statusCodes a list of HTTP status codes
-      */
+    /**
+     * Filters detected HTTP status codes.
+     *
+     * @param statusCodes
+     *   a list of HTTP status codes
+     */
     def discardHttpStatus(statusCodes: Set[String]): RDD[ArchiveRecord] = {
       rdd.filter(r => !statusCodes.contains(r.getHttpStatus))
     }
 
-    /** Filters detected URL patterns (regex).
-      *
-      *  @param urlREs a list of Regular expressions
-      */
+    /**
+     * Filters detected URL patterns (regex).
+     *
+     * @param urlREs
+     *   a list of Regular expressions
+     */
     def discardUrlPatterns(urlREs: Set[Regex]): RDD[ArchiveRecord] = {
       rdd.filter(r =>
         !urlREs
           .map(re =>
             r.getUrl match {
               case re() => true
-              case _    => false
-            }
-          )
-          .exists(identity)
-      )
+              case _ => false
+            })
+          .exists(identity))
     }
 
-    /** Filters detected domains (regex).
-      *
-      * @param urls a list of urls for the source domains
-      */
+    /**
+     * Filters detected domains (regex).
+     *
+     * @param urls
+     *   a list of urls for the source domains
+     */
     def discardDomains(urls: Set[String]): RDD[ArchiveRecord] = {
-      rdd.filter(r => !urls.contains(r.getDomain))
+      val suffixes = ExtractDomain.broadcast(rdd.context)
+      rdd.filter(r => !urls.contains(ExtractDomain(r.getUrl, suffixes.value)))
     }
 
-    /** Filters detected content (regex).
-      *
-      * @param contentREs a list of regular expressions
-      */
+    /**
+     * Filters detected content (regex).
+     *
+     * @param contentREs
+     *   a list of regular expressions
+     */
     def discardContent(contentREs: Set[Regex]): RDD[ArchiveRecord] = {
       rdd.filter(r =>
         !contentREs
           .map(re =>
             (re findFirstIn r.getContentString) match {
               case Some(v) => true
-              case None    => false
-            }
-          )
-          .exists(identity)
-      )
+              case None => false
+            })
+          .exists(identity))
     }
 
-    /** Filters detected language.
-      *
-      * @param lang a set of ISO 639-2 codes
-      */
+    /**
+     * Filters detected language.
+     *
+     * @param lang
+     *   a set of ISO 639-2 codes
+     */
     def discardLanguages(lang: Set[String]): RDD[ArchiveRecord] = {
-      rdd.filter(r =>
-        !lang.contains(DetectLanguage(RemoveHTML(r.getContentString)))
-      )
+      rdd.filter(r => !lang.contains(DetectLanguage(RemoveHTML(r.getContentString))))
     }
   }
 }

@@ -5,7 +5,7 @@
   <groupId>io.archivesunleashed</groupId>
   <artifactId>aut</artifactId>
   <packaging>jar</packaging>
-  <version>1.2.1-SNAPSHOT</version>
+  <version>2.0.1-SNAPSHOT</version>
   <name>Archives Unleashed Toolkit</name>
   <description>An open-source toolkit for analyzing web archives.</description>
   <url>https://github.com/archivesunleashed/aut</url>
@@ -20,10 +20,12 @@
     <project.build.sourceEncoding>UTF-8</project.build.sourceEncoding>
     <project.reporting.outputEncoding>UTF-8</project.reporting.outputEncoding>
     <project.name>${project.artifactId}</project.name>
-    <scala.version>2.12.10</scala.version>
+    <scala.version>2.12.18</scala.version>
     <scala.binary.version>2.12</scala.binary.version>
     <hadoop.version>2.7.4</hadoop.version>
-    <spark.version>3.0.1</spark.version>
+    <hadoop-aws.version>3.3.4</hadoop-aws.version>
+    <awssdk.version>2.20.162</awssdk.version>
+    <spark.version>3.5.9</spark.version>
     <guava.version>32.0.0-jre</guava.version>
     <github.global.server>github</github.global.server>
     <license.plugin.version>3.0</license.plugin.version>
@@ -33,17 +35,18 @@
     <github-site.plugin.version>0.12</github-site.plugin.version>
     <gpg.plugin.version>1.6</gpg.plugin.version>
     <build-helper.plugin.version>3.0.0</build-helper.plugin.version>
-    <deploy.plugin.version>2.8.2</deploy.plugin.version>
+    <central-publishing.plugin.version>0.12.0</central-publishing.plugin.version>
     <site.plugin.version>3.3</site.plugin.version>
     <project-info-reports.plugin.version>2.7</project-info-reports.plugin.version>
     <doxia-markdown.plugin.version>1.7</doxia-markdown.plugin.version>
     <failsafe.plugin.version>2.22.0</failsafe.plugin.version>
+    <dependency.plugin.version>3.11.0</dependency.plugin.version>
     <jxr.plugin.version>2.5</jxr.plugin.version>
     <surefire.plugin.version>2.22.0</surefire.plugin.version>
     <jacoco.plugin.version>0.8.4</jacoco.plugin.version>
     <versions.plugin.version>2.1</versions.plugin.version>
     <tika.version>3.2.2</tika.version>
-    <jackson.version>2.10.0</jackson.version>
+    <jackson.version>2.15.2</jackson.version>
     <scala.maven.plugin.version>4.5.4</scala.maven.plugin.version>
   </properties>
 
@@ -90,7 +93,7 @@
       <plugin>
         <groupId>org.apache.maven.plugins</groupId>
         <artifactId>maven-shade-plugin</artifactId>
-        <version>3.2.1</version>
+        <version>3.6.2</version>
         <executions>
           <execution>
             <phase>package</phase>
@@ -99,14 +102,29 @@
             </goals>
             <configuration>
               <transformers>
-                <transformer implementation="org.apache.maven.plugins.shade.resource.AppendingTransformer">
-                  <resource>META-INF/services/org.apache.lucene.codecs.Codec</resource>
-                </transformer>
+                <!-- Merges every META-INF/services file instead of keeping only one copy of each,
+                     and applies the relocations below to the class names in them. Without it, Tika
+                     found only one of its detectors (BPListDetector), so legacy Office files
+                     (.doc, .ppt, .xls; OLE2) were detected as application/x-tika-msoffice and
+                     dropped by wordProcessorFiles(), presentationProgramFiles() and
+                     spreadsheets(). Covered by TikaServicesIT. -->
+                <transformer implementation="org.apache.maven.plugins.shade.resource.ServicesResourceTransformer" />
               </transformers>
               <relocations>
                 <relocation>
                   <pattern>com.google.common.</pattern>
                   <shadedPattern>com.google.common.shaded.</shadedPattern>
+                </relocation>
+                <relocation>
+                  <pattern>org.apache.commons.io.</pattern>
+                  <shadedPattern>org.apache.commons.io.shaded.</shadedPattern>
+                </relocation>
+                <!-- See the org.brotli:dec dependency's comment above; without this, Sparkling's
+                     bundled BrotliCompressorInputStream collides with (and loses to) Spark's own
+                     bundled commons-compress at runtime, which lacks the Brotli decoder. -->
+                <relocation>
+                  <pattern>org.apache.commons.compress.</pattern>
+                  <shadedPattern>org.apache.commons.compress.shaded.</shadedPattern>
                 </relocation>
               </relocations>
               <!-- This fixes the issue "Invalid signature file digest for Manifest main attributes"
@@ -133,6 +151,53 @@
                 </excludes>
               </artifactSet>
             </configuration>
+          </execution>
+        </executions>
+      </plugin>
+
+      <!-- Fetches a deliberately old commons-io (the version Hadoop 2.x bundles) so
+           ShadedJarClasspathIT can put it on a forked JVM's classpath alongside the
+           fat jar, reproducing the classpath collision a real Spark/Hadoop
+           distribution causes at runtime, which `mvn test` alone can't catch
+           since it never runs code through the actual shaded/relocated fat jar. -->
+      <plugin>
+        <groupId>org.apache.maven.plugins</groupId>
+        <artifactId>maven-dependency-plugin</artifactId>
+        <version>${dependency.plugin.version}</version>
+        <executions>
+          <execution>
+            <id>copy-poison-commons-io</id>
+            <phase>pre-integration-test</phase>
+            <goals>
+              <goal>copy</goal>
+            </goals>
+            <configuration>
+              <artifactItems>
+                <artifactItem>
+                  <groupId>commons-io</groupId>
+                  <artifactId>commons-io</artifactId>
+                  <version>2.4</version>
+                  <outputDirectory>${project.build.directory}/it-classpath</outputDirectory>
+                  <destFileName>commons-io-old.jar</destFileName>
+                </artifactItem>
+              </artifactItems>
+            </configuration>
+          </execution>
+        </executions>
+      </plugin>
+      <plugin>
+        <groupId>org.apache.maven.plugins</groupId>
+        <artifactId>maven-failsafe-plugin</artifactId>
+        <version>${failsafe.plugin.version}</version>
+        <configuration>
+          <argLine>--illegal-access=permit</argLine>
+        </configuration>
+        <executions>
+          <execution>
+            <goals>
+              <goal>integration-test</goal>
+              <goal>verify</goal>
+            </goals>
           </execution>
         </executions>
       </plugin>
@@ -188,7 +253,7 @@
             <compilerPlugin>
               <groupId>org.scalameta</groupId>
               <artifactId>semanticdb-scalac_${scala.version}</artifactId>
-              <version>4.6.0</version>
+              <version>4.17.4</version>
             </compilerPlugin>
           </compilerPlugins>
         </configuration>
@@ -243,10 +308,20 @@
           </dependency>
         </dependencies>
       </plugin>
-      <!-- GitHub Pages -->
+      <!-- Publish releases to Maven Central through the Central Publisher Portal.
+           Replaces maven-deploy-plugin for `mvn deploy`. The server id must match
+           the <server> holding the Portal user token in ~/.m2/settings.xml. -->
       <plugin>
-        <artifactId>maven-deploy-plugin</artifactId>
-        <version>${deploy.plugin.version}</version>
+        <groupId>org.sonatype.central</groupId>
+        <artifactId>central-publishing-maven-plugin</artifactId>
+        <version>${central-publishing.plugin.version}</version>
+        <extensions>true</extensions>
+        <configuration>
+          <publishingServerId>central</publishingServerId>
+          <!-- Upload and validate, then publish by hand in the Portal. -->
+          <autoPublish>false</autoPublish>
+          <waitUntil>validated</waitUntil>
+        </configuration>
       </plugin>
       <plugin>
         <artifactId>maven-site-plugin</artifactId>
@@ -421,11 +496,6 @@
       <scope>test</scope>
     </dependency>
     <dependency>
-      <groupId>org.scala-lang.modules</groupId>
-      <artifactId>scala-parser-combinators_${scala.binary.version}</artifactId>
-      <version>1.1.2</version>
-    </dependency>
-    <dependency>
       <groupId>org.scala-lang</groupId>
       <artifactId>scala-library</artifactId>
       <version>${scala.version}</version>
@@ -435,26 +505,41 @@
       <artifactId>commons-codec</artifactId>
       <version>1.12</version>
     </dependency>
-    <dependency>
+    <dependency>  <!-- Needed for Sparkling's Brotli-encoded content support (provided scope in its
+                       own build, so it doesn't come along transitively: AUT must declare it
+                       directly). Relocated below (see the shade-plugin config) for the same reason
+                       as commons-io and Guava: without that, this copy's BrotliCompressorInputStream
+                       loses to Spark's own bundled commons-compress at runtime, which lacks the
+                       decoder just below (see that dependency's comment for how). -->
       <groupId>org.apache.commons</groupId>
       <artifactId>commons-compress</artifactId>
-      <version>[1.26.0,)</version>
+      <version>1.28.0</version>
+    </dependency>
+    <!-- Needed by commons-compress's BrotliCompressorInputStream, which Sparkling's HttpMessage
+         calls to decode Content-Encoding: br bodies. Nothing else here pulls it in (it is an
+         optional dependency of commons-compress). Without it, decoding such a body throws
+         NoClassDefFoundError, a fatal LinkageError that the Try around body decoding does not
+         catch, so a single Brotli-encoded record fails the whole Spark job.
+
+         Adding this dependency alone does not fix that, though: a real Spark distribution bundles
+         its own commons-compress (e.g. spark-3.5.9-bin-hadoop3/jars/commons-compress-1.23.0.jar),
+         and the JVM resolves an unqualified class name via the parent (system) class loader first.
+         So it's Spark's own BrotliCompressorInputStream that actually runs, not this fat jar's,
+         and *that* one still can't see org.brotli.dec.BrotliInputStream here, because a parent
+         loader can never see a child loader's classes. Relocating org.apache.commons.compress.
+         (below, same as commons-io and Guava already are, and for the same reason) fixes this:
+         Sparkling's bundled classes then call a package-renamed BrotliCompressorInputStream that
+         exists only in this fat jar, right alongside this decoder, so there's no longer a shared
+         name for Spark's copy to shadow. -->
+    <dependency>
+      <groupId>org.brotli</groupId>
+      <artifactId>dec</artifactId>
+      <version>0.1.2</version>
     </dependency>
     <dependency>
       <groupId>com.google.guava</groupId>
       <artifactId>guava</artifactId>
       <version>${guava.version}</version>
-    </dependency>
-    <dependency>
-      <groupId>org.apache.hadoop</groupId>
-      <artifactId>hadoop-mapreduce-client-core</artifactId>
-      <version>${hadoop.version}</version>
-      <exclusions>
-        <exclusion>
-          <groupId>javax.servlet</groupId>
-          <artifactId>servlet-api</artifactId>
-        </exclusion>
-      </exclusions>
     </dependency>
     <dependency>
       <groupId>org.apache.hadoop</groupId>
@@ -477,6 +562,10 @@
       <artifactId>spark-sql_${scala.binary.version}</artifactId>
       <version>${spark.version}</version>
     </dependency>
+    <!-- Not referenced directly in source, but needed at runtime for
+         Snappy-compressed WARC/ARC content via Hadoop's compression
+         codec framework; no test fixture exercises Snappy-compressed
+         content, so this has no test coverage either way. -->
     <dependency>
       <groupId>org.xerial.snappy</groupId>
       <artifactId>snappy-java</artifactId>
@@ -487,47 +576,45 @@
       <artifactId>jsoup</artifactId>
       <version>1.15.3</version>
     </dependency>
-    <dependency>
-      <groupId>org.netpreserve.commons</groupId>
-      <artifactId>webarchive-commons</artifactId>
-      <version>1.1.9</version>
-      <exclusions>
-        <exclusion>
-          <groupId>org.apache.hadoop</groupId>
-          <artifactId>hadoop-core</artifactId>
-        </exclusion>
-        <exclusion>
-          <groupId>org.apache.httpcomponents</groupId>
-          <artifactId>httpcore</artifactId>
-        </exclusion>
-        <exclusion>
-          <groupId>org.apache.httpcomponents</groupId>
-          <artifactId>httpclient</artifactId>
-        </exclusion>
-        <exclusion>
-          <groupId>joda-time</groupId>
-          <artifactId>joda-time</artifactId>
-        </exclusion>
-      </exclusions>
-    </dependency>
+    <!-- Not referenced directly in source, but Spark's own
+         org.apache.spark.metrics.sink.MetricsServlet needs it (via
+         ObjectMapper) to initialize a SparkContext at all; without
+         it, every job fails immediately on startup. -->
     <dependency>
       <groupId>com.fasterxml.jackson.core</groupId>
       <artifactId>jackson-databind</artifactId>
       <version>${jackson.version}</version>
+    </dependency>
+    <!-- Used directly (package.scala, GetExtensionMIME.scala, df/package.scala),
+         previously only present transitively via Tika. Declared explicitly and
+         pinned given the runtime classpath-collision history with Hadoop's
+         older bundled commons-io (see ShadedJarClasspathIT). -->
+    <dependency>
+      <groupId>commons-io</groupId>
+      <artifactId>commons-io</artifactId>
+      <version>2.20.0</version>
     </dependency>
     <dependency>
       <groupId>org.apache.tika</groupId>
       <artifactId>tika-core</artifactId>
       <version>${tika.version}</version>
     </dependency>
+    <!-- Used directly by ExtractTextFromPDFs.scala; previously only present
+         transitively via tika-parsers-standard-package. -->
     <dependency>
       <groupId>org.apache.tika</groupId>
-      <artifactId>tika-parsers</artifactId>
+      <artifactId>tika-parser-pdf-module</artifactId>
       <version>${tika.version}</version>
     </dependency>
     <dependency>
       <groupId>org.apache.tika</groupId>
-      <artifactId>tika-langdetect</artifactId>
+      <artifactId>tika-parsers-standard-package</artifactId>
+      <version>${tika.version}</version>
+      <type>pom</type>
+    </dependency>
+    <dependency>
+      <groupId>org.apache.tika</groupId>
+      <artifactId>tika-langdetect-optimaize</artifactId>
       <version>${tika.version}</version>
       <exclusions>
         <exclusion>
@@ -554,32 +641,44 @@
       <artifactId>boilerpipe</artifactId>
       <version>1.2.2</version>
     </dependency>
-    <dependency>  <!-- Needed for running boilerpipe. -->
-      <groupId>xerces</groupId>
-      <artifactId>xercesImpl</artifactId>
-      <version>2.12.2</version>
-    </dependency>
-    <dependency>
-      <groupId>tl.lin</groupId>
-      <artifactId>lintools-datatypes</artifactId>
-      <version>1.1.1</version>
-    </dependency>
-    <!--START pull #321-->
+    <!-- tika-langdetect-optimaize excludes the official
+         com.optimaize.languagedetector:language-detector and needs a
+         substitute on the classpath at runtime (OptimaizeLangDetector
+         delegates to com.optimaize.langdetect.* classes); this republish
+         under different coordinates is that substitute. -->
     <dependency>
       <groupId>com.github.netarchivesuite</groupId>
       <artifactId>language-detector</artifactId>
       <version>language-detector-0.6a</version>
     </dependency>
-    <!--END pull #321-->
-    <dependency>
-      <groupId>org.apache.hadoop</groupId>
-      <artifactId>hadoop-aws</artifactId>
-      <version>${hadoop.version}</version>
-    </dependency>
     <dependency>
       <groupId>com.github.internetarchive</groupId>
       <artifactId>Sparkling</artifactId>
-      <version>main-f002a0509e-1</version>
+      <version>8d9b54a</version>
+    </dependency>
+    <!-- Hadoop's S3A connector, for s3a:// paths in RecordLoader.loadArchives. Provided, not
+         bundled: it needs aws-java-sdk-bundle, which carries every AWS service client and would
+         add ~450 MB to the fat jar. Users add it at launch with Spark's packages option
+         (org.apache.hadoop:hadoop-aws:3.3.4), matching the Hadoop their Spark runs on
+         (spark-core's hadoop-client-api, not ${hadoop.version}). -->
+    <dependency>
+      <groupId>org.apache.hadoop</groupId>
+      <artifactId>hadoop-aws</artifactId>
+      <version>${hadoop-aws.version}</version>
+      <scope>provided</scope>
+    </dependency>
+    <!-- AWS SDK v2, for s3:// paths read through Sparkling's S3Client/HybridDfsIO
+         (S3_ENDPOINT, AWS_ACCESS_KEY_ID, AWS_SECRET_ACCESS_KEY). Sparkling declares these
+         as provided, so AUT must bundle them; keep the version in step with Sparkling's. -->
+    <dependency>
+      <groupId>software.amazon.awssdk</groupId>
+      <artifactId>s3</artifactId>
+      <version>${awssdk.version}</version>
+    </dependency>
+    <dependency>
+      <groupId>software.amazon.awssdk</groupId>
+      <artifactId>url-connection-client</artifactId>
+      <version>${awssdk.version}</version>
     </dependency>
   </dependencies>
 
@@ -656,47 +755,12 @@
     </profile>
   </profiles>
 
-  <pluginRepositories>
-    <pluginRepository>
-      <id>sonatype-nexus-snapshots</id>
-      <name>Sonatype Nexus Snapshots</name>
-      <url>https://oss.sonatype.org/content/repositories/snapshots</url>
-      <releases>
-        <enabled>false</enabled>
-      </releases>
-      <snapshots>
-        <enabled>true</enabled>
-      </snapshots>
-    </pluginRepository>
-
-    <pluginRepository>
-      <id>sonatype-nexus-staging</id>
-      <name>Nexus Release Repository</name>
-      <url>https://oss.sonatype.org/content/repositories/releases</url>
-      <releases>
-        <enabled>true</enabled>
-      </releases>
-      <snapshots>
-        <enabled>false</enabled>
-      </snapshots>
-    </pluginRepository>
-  </pluginRepositories>
-
   <distributionManagement>
     <site>
       <id>gh-pages</id>
       <name>Deployment through GitHub's site deployment plugin</name>
       <url>${project.version}</url>
     </site>
-    <snapshotRepository>
-      <id>sonatype-nexus-snapshots</id>
-      <name>Sonatype Nexus Shapshots</name>
-      <url>https://oss.sonatype.org/content/repositories/snapshots/</url>
-    </snapshotRepository>
-    <repository>
-      <id>sonatype-nexus-staging</id>
-      <url>https://oss.sonatype.org/service/local/staging/deploy/maven2/</url>
-    </repository>
   </distributionManagement>
 
 </project>

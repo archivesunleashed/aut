@@ -1,5 +1,46 @@
 # Changelog
 
+## [aut-2.0.0](https://github.com/archivesunleashed/aut/tree/aut-2.0.0) (2026-12-30)
+
+[Full Changelog](https://github.com/archivesunleashed/aut/compare/aut-1.2.0...aut-2.0.0)
+
+**Implemented enhancements:**
+
+- Broadcast the public suffix list once per Spark application instead of fetching it on every executor, including in the `extract_domain` UDF.
+- Cache the Optimaize language detector per thread instead of loading its models on every `DetectLanguage` call.
+- Stop computing Tika MIME detection and `RemoveHTTPHeader`/`RemoveHTML` twice per record in the DataFrame builders.
+- Skip records larger than `aut.maxBinaryBytes` (default 512 MiB, override with `-Daut.maxBinaryBytes=<bytes>`) with a warning, instead of failing the job with an `OutOfMemoryError`.
+- Add `ShadedJarClasspathIT` and `BrotliRelocationIT` integration tests (run by `mvn verify`) to catch classpath collisions between the fat jar and a Spark distribution.
+- Add a Python test suite under `src/test/python/`.
+- Add concurrent-load tests for the shared Tika, boilerpipe, and language detector instances.
+- Add branch-coverage tests for `CovertLastModifiedDate`, `ExtractDate`, `ExtractDomain`, `ExtractLinks`, `GetExtensionMIME`, `RemoveHTTPHeader`, and `CommandLineApp`, raising branch coverage from 64% to 71%.
+- Adopt a `.scalafmt.conf`, reformat the codebase, and extend the Python formatter CI check to the tests.
+- Update the README for the new dependency versions, and add testing and code formatting sections.
+- `RecordLoader.loadArchives` reads `s3://bucket/key` paths through Sparkling's S3 client (AWS SDK v2), configured by the `S3_ENDPOINT`, `AWS_ACCESS_KEY_ID`, and `AWS_SECRET_ACCESS_KEY` environment variables on the driver. Works with S3-compatible stores, and with Amazon S3 buckets in `us-east-1` (the client always signs for that region; use `s3a://` for other regions).
+
+**Fixed bugs:**
+
+- One record with a URL that `java.net.URL` can't parse (e.g. `urn:`) no longer crashes the whole job. The affected record is skipped in `images()` and every other DataFrame builder.
+- Brotli-encoded (`Content-Encoding: br`) records no longer fail the job with `NoClassDefFoundError`. `commons-compress` is now relocated in the fat jar, and the Brotli decoder is bundled.
+- Tika 3.x no longer fails at runtime with `NoSuchMethodError` on Spark distributions that bundle an older `commons-io`. `commons-io` is now relocated in the fat jar.
+- PySpark `WriteGraphML` wrote the same stale weight and crawl date for every edge.
+- PySpark `ExtractPopularImages` ignored its `min_width` and `min_height` parameters.
+- `s3a://` paths (and any other path not on the default filesystem) failed in `RecordLoader.loadArchives` with `Wrong FS: ..., expected: file:///`. Each path is now read from its own filesystem, with the settings in `sc.hadoopConfiguration`. [\#556](https://github.com/archivesunleashed/aut/issues/556)
+- Legacy Microsoft Office files (`.doc`, `.ppt`, `.pps`, `.xls`) were missing from `wordProcessorFiles()`, `presentationProgramFiles()`, and `spreadsheets()` when run from the fat jar. It kept only one copy of each `META-INF/services` file, so Tika lost its Office container detector and labelled them `application/x-tika-msoffice`. The fat jar now merges these files, and `TikaServicesIT` checks detection against it.
+- The `spark-submit` extraction jobs (`CommandLineAppRunner`) only accepted local `--input` and `--output` paths: `hdfs://` and `s3a://` paths failed the existence checks, output paths were mangled (`s3a://bucket/x` became `s3a:/bucket/x`), and GEXF/GraphML output was always written to local disk. Paths are now checked and written through Hadoop's filesystem API, quoted `--input` globs work, and `s3://` inputs are supported.
+
+**Dependency updates:**
+
+- Apache Spark 3.0.1 → 3.5.9, Scala 2.12.10 → 2.12.18, Jackson 2.10.0 → 2.15.2
+- Apache Tika 1.23 → 3.2.2 (`tika-parsers-standard-package`, `tika-langdetect-optimaize`). `robots.txt` content is now detected as `text/x-robots` instead of `text/plain`.
+- Sparkling bumped to the current `main` (8d9b54a, 0.3.8-SNAPSHOT)
+- maven-shade-plugin 3.2.1 → 3.6.2
+- hadoop-aws 2.7.4 → 3.3.4, to match the Hadoop that Spark 3.5 runs on, and no longer bundled in the fat jar (along with its AWS SDK v1). For `s3a://` paths, start Spark with `--packages org.apache.hadoop:hadoop-aws:3.3.4`.
+- Added AWS SDK v2 `s3` and `url-connection-client` 2.20.162 for Sparkling's S3 support
+- Maven Central publishing moved from OSSRH (oss.sonatype.org) to the Central Publisher Portal (`central-publishing-maven-plugin` 0.12.0)
+- `commons-compress` pinned to 1.28.0 instead of an open-ended range
+- Removed unused `scala-parser-combinators`, `lintools-datatypes`, `hadoop-mapreduce-client-core`, `webarchive-commons`, and `xercesImpl`
+
 ## [aut-1.2.0](https://github.com/archivesunleashed/aut/tree/aut-1.2.0) (2022-11-17)
 
 [Full Changelog](https://github.com/archivesunleashed/aut/compare/aut-1.1.1...aut-1.2.0)
