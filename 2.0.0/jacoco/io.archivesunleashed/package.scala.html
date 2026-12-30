@@ -1,0 +1,1302 @@
+<?xml version="1.0" encoding="UTF-8"?><!DOCTYPE html PUBLIC "-//W3C//DTD XHTML 1.0 Strict//EN" "http://www.w3.org/TR/xhtml1/DTD/xhtml1-strict.dtd"><html xmlns="http://www.w3.org/1999/xhtml" lang="en"><head><meta http-equiv="Content-Type" content="text/html;charset=UTF-8"/><link rel="stylesheet" href="../jacoco-resources/report.css" type="text/css"/><link rel="shortcut icon" href="../jacoco-resources/report.gif" type="image/gif"/><title>package.scala</title><link rel="stylesheet" href="../jacoco-resources/prettify.css" type="text/css"/><script type="text/javascript" src="../jacoco-resources/prettify.js"></script></head><body onload="window['PR_TAB_WIDTH']=4;prettyPrint()"><div class="breadcrumb" id="breadcrumb"><span class="info"><a href="../jacoco-sessions.html" class="el_session">Sessions</a></span><a href="../index.html" class="el_report">Archives Unleashed Toolkit</a> &gt; <a href="index.source.html" class="el_package">io.archivesunleashed</a> &gt; <span class="el_source">package.scala</span></div><h1>package.scala</h1><pre class="source lang-java linenums">/*
+ * Copyright © 2017 The Archives Unleashed Project
+ *
+ * Licensed under the Apache License, Version 2.0 (the &quot;License&quot;);
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an &quot;AS IS&quot; BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+package io
+
+import java.io.InputStream
+import java.security.MessageDigest
+import java.util.Base64
+
+import io.archivesunleashed.matchbox.{
+  CovertLastModifiedDate,
+  DetectLanguage,
+  DetectMimeTypeTika,
+  ExtractDate,
+  ExtractDomain,
+  ExtractImageDetails,
+  ExtractImageLinks,
+  ExtractLinks,
+  GetExtensionMIME,
+  RemoveHTML,
+  RemoveHTTPHeader
+}
+import io.archivesunleashed.matchbox.ExtractDate.DateComponent
+import io.archivesunleashed.matchbox.ExtractDate.DateComponent.DateComponent
+import java.net.URL
+
+import org.apache.commons.codec.binary.Hex
+import org.apache.commons.io.FilenameUtils
+import org.apache.hadoop.fs.{FileSystem, Path}
+import org.apache.spark.rdd.RDD
+import org.apache.spark.sql.types.{BinaryType, IntegerType, StringType, StructField, StructType}
+import org.apache.spark.sql.{DataFrame, Row, SparkSession}
+import org.apache.spark.SparkContext
+import org.archive.webservices.sparkling.io.IOUtil
+import org.archive.webservices.sparkling.util.{IteratorUtil, ManagedVal, ValueSupplier}
+import org.archive.webservices.sparkling.warc.WarcLoader
+
+import scala.language.postfixOps
+import scala.reflect.ClassTag
+import scala.util.matching.Regex
+
+/**
+ * Package object which supplies implicits to augment generic RDDs with AUT-specific
+ * transformations.
+ */
+<span class="fc" id="L59">package object archivesunleashed {</span>
+
+  /** Loads records from either WARCs or ARCs. */
+<span class="fc" id="L62">  object RecordLoader {</span>
+
+    /**
+     * Gets all non-empty archive files.
+     *
+     * @param dir
+     *   the path to the directory containing archive files
+     * @param fs
+     *   filesystem
+     * @return
+     *   a String consisting of all non-empty archive files path.
+     */
+    def getFiles(dir: Path, fs: FileSystem): String = {
+<span class="nc" id="L75">      val statuses = fs.globStatus(dir)</span>
+<span class="nc" id="L76">      val files = statuses</span>
+<span class="nc" id="L77">        .filter(f =&gt; fs.getContentSummary(f.getPath).getLength &gt; 0)</span>
+<span class="nc" id="L78">        .map(f =&gt; f.getPath)</span>
+<span class="nc" id="L79">      files.mkString(&quot;,&quot;)</span>
+    }
+
+    /**
+     * Creates an Archive Record RDD from a WARC or ARC file.
+     *
+     * @param path
+     *   the path to the WARC(s)
+     * @param sc
+     *   the apache spark context
+     * @return
+     *   an RDD of ArchiveRecords for mapping.
+     */
+    def loadArchives(path: String, sc: SparkContext): RDD[ArchiveRecord] = {
+<span class="pc bpc" id="L93" title="1 of 2 branches missed.">      val (files, open) = ArchiveSource.files(path, sc)</span>
+<span class="fc" id="L94">      files.flatMap { path =&gt;</span>
+        val filename = path.split('/').last
+        val in = open(path)
+        var prev: Option[ManagedVal[ValueSupplier[InputStream]]] = None
+        IteratorUtil.cleanup(
+          WarcLoader.load(in).filter(r =&gt; r.isResponse || r.isRevisit).map { record =&gt;
+            for (p &lt;- prev) p.clear(false)
+            val buffered = IOUtil.buffer(lazyEval = true) { out =&gt;
+              IOUtil.copy(record.payload, out)
+            }
+            prev = Some(buffered)
+            new SparklingArchiveRecord(filename, record, buffered)
+          },
+          () =&gt; {
+            for (p &lt;- prev) p.clear(false)
+            in.close()
+          })
+      }
+    }
+  }
+
+  /** A Wrapper class around RDD to simplify counting. */
+<span class="fc" id="L116">  implicit class CountableRDD[T: ClassTag](rdd: RDD[T]) extends java.io.Serializable {</span>
+    def countItems(): RDD[(T, Int)] = {
+<span class="fc" id="L118">      rdd</span>
+<span class="fc" id="L119">        .map(r =&gt; (r, 1))</span>
+<span class="fc" id="L120">        .reduceByKey((c1, c2) =&gt; c1 + c2)</span>
+<span class="fc" id="L121">        .sortBy(f =&gt; f._2, ascending = false)</span>
+    }
+  }
+
+  /**
+   * A Wrapper class around DF to allow Dfs of type ArchiveRecord to be queried via a fluent API.
+   *
+   * To load such an DF, please use [[RecordLoader]] and apply .all() on it.
+   */
+<span class="fc" id="L130">  implicit class WARecordDF(df: DataFrame) extends java.io.Serializable {</span>
+
+<span class="fc" id="L132">    val spark = SparkSession.builder().master(&quot;local&quot;).getOrCreate()</span>
+    // scalastyle:off
+    import spark.implicits._
+    // scalastyle:on
+
+    /** Removes all non-html-based data (images, executables, etc.) from html text. */
+    def keepValidPagesDF(): DataFrame = {
+<span class="fc" id="L139">      df.filter($&quot;crawl_date&quot; isNotNull)</span>
+        .filter(
+<span class="fc" id="L141">          !($&quot;url&quot;.rlike(&quot;.*robots\\.txt$&quot;)) &amp;&amp;</span>
+<span class="fc" id="L142">            ($&quot;mime_type_web_server&quot;.rlike(&quot;text/html&quot;) ||</span>
+<span class="fc" id="L143">              $&quot;mime_type_web_server&quot;.rlike(&quot;application/xhtml+xml&quot;) ||</span>
+<span class="fc" id="L144">              $&quot;url&quot;.rlike(&quot;(?i).*htm$&quot;) ||</span>
+<span class="fc" id="L145">              $&quot;url&quot;.rlike(&quot;(?i).*html$&quot;)))</span>
+<span class="fc" id="L146">        .filter($&quot;http_status_code&quot; === 200)</span>
+    }
+  }
+
+  /**
+   * A Wrapper class around RDD to allow RDDs of type ArchiveRecord to be queried via a fluent
+   * API.
+   *
+   * To load such an RDD, please see [[RecordLoader]].
+   */
+<span class="fc" id="L156">  implicit class WARecordRDD(rdd: RDD[ArchiveRecord]) extends java.io.Serializable {</span>
+
+    /* Creates a column for Bytes as well in Dataframe.
+       Call KeepImages OR KeepValidPages on RDD depending upon the requirement before calling this method. */
+    def all(): DataFrame = {
+<span class="fc" id="L161">      val suffixes = ExtractDomain.broadcast(rdd.context)</span>
+<span class="fc" id="L162">      val records = rdd</span>
+        .removeFiledesc()
+<span class="fc" id="L164">        .map(r =&gt;</span>
+          Row(
+            r.getCrawlDate,
+            CovertLastModifiedDate(r.getLastModified),
+            ExtractDomain(r.getUrl, suffixes.value)
+              .replaceAll(&quot;^\\s*www\\.&quot;, &quot;&quot;),
+            r.getUrl,
+            r.getMimeType,
+            DetectMimeTypeTika(r.getBinaryBytes),
+            r.getContentString,
+            r.getBinaryBytes,
+            r.getHttpStatus,
+            r.getArchiveFilename))
+
+<span class="fc" id="L178">      val schema = new StructType()</span>
+<span class="fc" id="L179">        .add(StructField(&quot;crawl_date&quot;, StringType, true))</span>
+<span class="fc" id="L180">        .add(StructField(&quot;last_modified_date&quot;, StringType, true))</span>
+<span class="fc" id="L181">        .add(StructField(&quot;domain&quot;, StringType, true))</span>
+<span class="fc" id="L182">        .add(StructField(&quot;url&quot;, StringType, true))</span>
+<span class="fc" id="L183">        .add(StructField(&quot;mime_type_web_server&quot;, StringType, true))</span>
+<span class="fc" id="L184">        .add(StructField(&quot;mime_type_tika&quot;, StringType, true))</span>
+<span class="fc" id="L185">        .add(StructField(&quot;raw_content&quot;, StringType, true))</span>
+<span class="fc" id="L186">        .add(StructField(&quot;bytes&quot;, BinaryType, true))</span>
+<span class="fc" id="L187">        .add(StructField(&quot;http_status_code&quot;, StringType, true))</span>
+<span class="fc" id="L188">        .add(StructField(&quot;archive_filename&quot;, StringType, true))</span>
+
+<span class="fc" id="L190">      val sqlContext = SparkSession.builder()</span>
+<span class="fc" id="L191">      sqlContext.getOrCreate().createDataFrame(records, schema)</span>
+    }
+
+    /** Filters out filedesc:// and dns: records. */
+    def removeFiledesc(): RDD[ArchiveRecord] = {
+<span class="fc" id="L196">      rdd.filter(r =&gt;</span>
+        !r.getUrl.toLowerCase.startsWith(&quot;filedesc:&quot;)
+          &amp;&amp; !r.getUrl.toLowerCase.startsWith(&quot;dns:&quot;))
+    }
+
+    /** Removes all non-html-based data (images, executables, etc.) from html text. */
+    def keepValidPages(): RDD[ArchiveRecord] = {
+<span class="fc" id="L203">      rdd.filter(r =&gt;</span>
+        r.getCrawlDate != null
+          &amp;&amp; (r.getMimeType == &quot;text/html&quot;
+            || r.getMimeType == &quot;application/xhtml+xml&quot;
+            || r.getUrl.toLowerCase.endsWith(&quot;htm&quot;)
+            || r.getUrl.toLowerCase.endsWith(&quot;html&quot;))
+          &amp;&amp; !r.getUrl.toLowerCase.endsWith(&quot;robots.txt&quot;)
+          &amp;&amp; r.getHttpStatus == &quot;200&quot;)
+    }
+
+    /** Extracts webpages with columns for crawl data, url, MIME type, and content. */
+    def webpages(): DataFrame = {
+<span class="fc" id="L215">      val suffixes = ExtractDomain.broadcast(rdd.context)</span>
+<span class="fc" id="L216">      val records = rdd</span>
+<span class="fc" id="L217">        .removeFiledesc()</span>
+        .keepValidPages()
+<span class="fc" id="L219">        .map { r =&gt;</span>
+          val content = RemoveHTML(RemoveHTTPHeader(r.getContentString))
+          Row(
+            r.getCrawlDate,
+            CovertLastModifiedDate(r.getLastModified),
+            ExtractDomain(r.getUrl, suffixes.value)
+              .replaceAll(&quot;^\\s*www\\.&quot;, &quot;&quot;),
+            r.getUrl,
+            r.getMimeType,
+            DetectMimeTypeTika(r.getBinaryBytes),
+            DetectLanguage(content),
+            content)
+        }
+
+<span class="fc" id="L233">      val schema = new StructType()</span>
+<span class="fc" id="L234">        .add(StructField(&quot;crawl_date&quot;, StringType, true))</span>
+<span class="fc" id="L235">        .add(StructField(&quot;last_modified_date&quot;, StringType, true))</span>
+<span class="fc" id="L236">        .add(StructField(&quot;domain&quot;, StringType, true))</span>
+<span class="fc" id="L237">        .add(StructField(&quot;url&quot;, StringType, true))</span>
+<span class="fc" id="L238">        .add(StructField(&quot;mime_type_web_server&quot;, StringType, true))</span>
+<span class="fc" id="L239">        .add(StructField(&quot;mime_type_tika&quot;, StringType, true))</span>
+<span class="fc" id="L240">        .add(StructField(&quot;language&quot;, StringType, true))</span>
+<span class="fc" id="L241">        .add(StructField(&quot;content&quot;, StringType, true))</span>
+
+<span class="fc" id="L243">      val sqlContext = SparkSession.builder()</span>
+<span class="fc" id="L244">      sqlContext.getOrCreate().createDataFrame(records, schema)</span>
+    }
+
+    /**
+     * Extracts a webgraph with columns for crawl date, source url, destination url, and anchor
+     * text.
+     */
+    def webgraph(): DataFrame = {
+<span class="fc" id="L252">      val records = rdd</span>
+<span class="fc" id="L253">        .removeFiledesc()</span>
+        .keepValidPages()
+<span class="fc" id="L255">        .flatMap(r =&gt;</span>
+          ExtractLinks(r.getUrl, r.getContentString)
+            .map(t =&gt; (r.getCrawlDate, t._1, t._2, t._3)))
+<span class="fc" id="L258">        .filter(t =&gt; t._2 != &quot;&quot; &amp;&amp; t._3 != &quot;&quot;)</span>
+<span class="fc" id="L259">        .map(t =&gt; Row(t._1, t._2, t._3, t._4))</span>
+
+<span class="fc" id="L261">      val schema = new StructType()</span>
+<span class="fc" id="L262">        .add(StructField(&quot;crawl_date&quot;, StringType, true))</span>
+<span class="fc" id="L263">        .add(StructField(&quot;src&quot;, StringType, true))</span>
+<span class="fc" id="L264">        .add(StructField(&quot;dest&quot;, StringType, true))</span>
+<span class="fc" id="L265">        .add(StructField(&quot;anchor&quot;, StringType, true))</span>
+
+<span class="fc" id="L267">      val sqlContext = SparkSession.builder();</span>
+<span class="fc" id="L268">      sqlContext.getOrCreate().createDataFrame(records, schema)</span>
+    }
+
+    /* Extracts all the images links from a source page. */
+    def imagegraph(): DataFrame = {
+<span class="fc" id="L273">      val records = rdd</span>
+<span class="fc" id="L274">        .removeFiledesc()</span>
+        .keepValidPages()
+<span class="fc" id="L276">        .flatMap(r =&gt;</span>
+          ExtractImageLinks(r.getUrl, r.getContentString)
+            .map(t =&gt; (r.getCrawlDate, t._1, t._2, t._3)))
+<span class="fc" id="L279">        .filter(t =&gt; t._2 != &quot;&quot; &amp;&amp; t._3 != &quot;&quot;)</span>
+<span class="fc" id="L280">        .map(t =&gt; Row(t._1, t._2, t._3, t._4))</span>
+
+<span class="fc" id="L282">      val schema = new StructType()</span>
+<span class="fc" id="L283">        .add(StructField(&quot;crawl_date&quot;, StringType, true))</span>
+<span class="fc" id="L284">        .add(StructField(&quot;src&quot;, StringType, true))</span>
+<span class="fc" id="L285">        .add(StructField(&quot;image_url&quot;, StringType, true))</span>
+<span class="fc" id="L286">        .add(StructField(&quot;alt_text&quot;, StringType, true))</span>
+
+<span class="fc" id="L288">      val sqlContext = SparkSession.builder();</span>
+<span class="fc" id="L289">      sqlContext.getOrCreate().createDataFrame(records, schema)</span>
+    }
+
+    /* Extract image bytes and image metadata. */
+    def images(): DataFrame = {
+      // DetectMimeTypeTika(r.getBinaryBytes) is computed once here and
+      // reused below (see package.scala history for why: it used to be
+      // computed twice, once in keepImages()'s own filter and again in
+      // this method's row-building step).
+<span class="fc" id="L298">      val rowsRdd = rdd</span>
+<span class="fc" id="L299">        .map(r =&gt; (r, DetectMimeTypeTika(r.getBinaryBytes)))</span>
+<span class="fc" id="L300">        .filter { case (r, mimeTypeTika) =&gt;</span>
+          r.getCrawlDate != null &amp;&amp; mimeTypeTika.startsWith(&quot;image/&quot;)
+        }
+<span class="fc" id="L303">        .mapPartitions(iter =&gt; {</span>
+          val out = scala.collection.mutable.ArrayBuffer.empty[Row]
+          iter.foreach { case (r, mimeTypeTika) =&gt;
+            try {
+              val image = ExtractImageDetails(r.getUrl, mimeTypeTika, r.getBinaryBytes)
+
+              if (image != null) {
+                try {
+                  // try to parse URL; if it's invalid we skip the record
+                  val url = new URL(r.getUrl)
+                  val filename = FilenameUtils.getName(url.getPath)
+                  val extension = GetExtensionMIME(url.getPath, mimeTypeTika)
+
+                  // defensive guards for all fields
+                  val crawlDate: String = if (r.getCrawlDate != null) r.getCrawlDate else &quot;&quot;
+                  val lastModified: String =
+                    if (r.getLastModified != null) CovertLastModifiedDate(r.getLastModified)
+                    else &quot;&quot;
+                  val urlStr: String = if (r.getUrl != null) r.getUrl else &quot;&quot;
+                  val mimeServer: String = if (r.getMimeType != null) r.getMimeType else &quot;&quot;
+                  val mimeTikaStr: String = if (mimeTypeTika != null) mimeTypeTika else &quot;&quot;
+
+                  // box ints into java.lang.Integer to avoid unboxing NPEs
+                  val widthBox: java.lang.Integer =
+                    try { java.lang.Integer.valueOf(image.width) }
+                    catch { case _: Throwable =&gt; null }
+                  val heightBox: java.lang.Integer =
+                    try { java.lang.Integer.valueOf(image.height) }
+                    catch { case _: Throwable =&gt; null }
+
+                  val md5: String = if (image.md5Hash != null) image.md5Hash else &quot;&quot;
+                  val sha1: String = if (image.sha1Hash != null) image.sha1Hash else &quot;&quot;
+                  val bytes: String = if (image.body != null) image.body else &quot;&quot;
+
+                  out += Row(
+                    crawlDate,
+                    lastModified,
+                    urlStr,
+                    filename,
+                    extension,
+                    mimeServer,
+                    mimeTikaStr,
+                    widthBox,
+                    heightBox,
+                    md5,
+                    sha1,
+                    bytes)
+                } catch {
+                  case _: java.net.MalformedURLException =&gt; () // skip invalid URL
+                  case _: Throwable =&gt; () // skip other per-record issues
+                }
+              }
+            } catch {
+              case _: Throwable =&gt; () // skip record on any upstream failure
+            }
+          }
+          out.iterator
+        })
+
+<span class="fc" id="L362">      val schema = new StructType()</span>
+<span class="fc" id="L363">        .add(StructField(&quot;crawl_date&quot;, StringType, true))</span>
+<span class="fc" id="L364">        .add(StructField(&quot;last_modified_date&quot;, StringType, true))</span>
+<span class="fc" id="L365">        .add(StructField(&quot;url&quot;, StringType, true))</span>
+<span class="fc" id="L366">        .add(StructField(&quot;filename&quot;, StringType, true))</span>
+<span class="fc" id="L367">        .add(StructField(&quot;extension&quot;, StringType, true))</span>
+<span class="fc" id="L368">        .add(StructField(&quot;mime_type_web_server&quot;, StringType, true))</span>
+<span class="fc" id="L369">        .add(StructField(&quot;mime_type_tika&quot;, StringType, true))</span>
+<span class="fc" id="L370">        .add(StructField(&quot;width&quot;, IntegerType, true))</span>
+<span class="fc" id="L371">        .add(StructField(&quot;height&quot;, IntegerType, true))</span>
+<span class="fc" id="L372">        .add(StructField(&quot;md5&quot;, StringType, true))</span>
+<span class="fc" id="L373">        .add(StructField(&quot;sha1&quot;, StringType, true))</span>
+<span class="fc" id="L374">        .add(StructField(&quot;bytes&quot;, StringType, true))</span>
+
+<span class="fc" id="L376">      val sqlContext = SparkSession.builder()</span>
+<span class="fc" id="L377">      sqlContext.getOrCreate().createDataFrame(rowsRdd, schema)</span>
+    }
+
+    /* Extract PDF bytes and PDF metadata. */
+    def pdfs(): DataFrame = {
+<span class="fc" id="L382">      val records = rdd</span>
+<span class="fc" id="L383">        .map(r =&gt; (r, (DetectMimeTypeTika(r.getBinaryBytes))))</span>
+<span class="fc" id="L384">        .filter(r =&gt; r._2 == &quot;application/pdf&quot;)</span>
+<span class="fc" id="L385">        .mapPartitions(iter =&gt; {</span>
+          val out = scala.collection.mutable.ArrayBuffer.empty[Row]
+          iter.foreach { r =&gt;
+            try {
+              val bytes = r._1.getBinaryBytes
+              val md5Hash =
+                new String(Hex.encodeHex(MessageDigest.getInstance(&quot;MD5&quot;).digest(bytes)))
+              val sha1Hash =
+                new String(Hex.encodeHex(MessageDigest.getInstance(&quot;SHA1&quot;).digest(bytes)))
+              val encodedBytes = Base64.getEncoder.encodeToString(bytes)
+              val url = new URL(r._1.getUrl)
+              val filename = FilenameUtils.getName(url.getPath())
+              val extension = GetExtensionMIME(url.getPath(), r._2)
+              out += Row(
+                r._1.getCrawlDate,
+                CovertLastModifiedDate(r._1.getLastModified),
+                r._1.getUrl,
+                filename,
+                extension,
+                r._1.getMimeType,
+                r._2,
+                md5Hash,
+                sha1Hash,
+                encodedBytes)
+            } catch {
+              case _: java.net.MalformedURLException =&gt; () // skip invalid URL
+              case _: Throwable =&gt; () // skip other per-record issues
+            }
+          }
+          out.iterator
+        })
+
+<span class="fc" id="L417">      val schema = new StructType()</span>
+<span class="fc" id="L418">        .add(StructField(&quot;crawl_date&quot;, StringType, true))</span>
+<span class="fc" id="L419">        .add(StructField(&quot;last_modified_date&quot;, StringType, true))</span>
+<span class="fc" id="L420">        .add(StructField(&quot;url&quot;, StringType, true))</span>
+<span class="fc" id="L421">        .add(StructField(&quot;filename&quot;, StringType, true))</span>
+<span class="fc" id="L422">        .add(StructField(&quot;extension&quot;, StringType, true))</span>
+<span class="fc" id="L423">        .add(StructField(&quot;mime_type_web_server&quot;, StringType, true))</span>
+<span class="fc" id="L424">        .add(StructField(&quot;mime_type_tika&quot;, StringType, true))</span>
+<span class="fc" id="L425">        .add(StructField(&quot;md5&quot;, StringType, true))</span>
+<span class="fc" id="L426">        .add(StructField(&quot;sha1&quot;, StringType, true))</span>
+<span class="fc" id="L427">        .add(StructField(&quot;bytes&quot;, StringType, true))</span>
+
+<span class="fc" id="L429">      val sqlContext = SparkSession.builder();</span>
+<span class="fc" id="L430">      sqlContext.getOrCreate().createDataFrame(records, schema)</span>
+    }
+
+    /* Extract audio bytes and audio metadata. */
+    def audio(): DataFrame = {
+<span class="fc" id="L435">      val records = rdd</span>
+<span class="fc" id="L436">        .map(r =&gt; (r, (DetectMimeTypeTika(r.getBinaryBytes))))</span>
+<span class="fc" id="L437">        .filter(r =&gt; r._2.startsWith(&quot;audio/&quot;))</span>
+<span class="fc" id="L438">        .mapPartitions(iter =&gt; {</span>
+          val out = scala.collection.mutable.ArrayBuffer.empty[Row]
+          iter.foreach { r =&gt;
+            try {
+              val bytes = r._1.getBinaryBytes
+              val md5Hash =
+                new String(Hex.encodeHex(MessageDigest.getInstance(&quot;MD5&quot;).digest(bytes)))
+              val sha1Hash =
+                new String(Hex.encodeHex(MessageDigest.getInstance(&quot;SHA1&quot;).digest(bytes)))
+              val encodedBytes = Base64.getEncoder.encodeToString(bytes)
+              val url = new URL(r._1.getUrl)
+              val filename = FilenameUtils.getName(url.getPath())
+              val extension = GetExtensionMIME(url.getPath(), r._2)
+              out += Row(
+                r._1.getCrawlDate,
+                CovertLastModifiedDate(r._1.getLastModified),
+                r._1.getUrl,
+                filename,
+                extension,
+                r._1.getMimeType,
+                r._2,
+                md5Hash,
+                sha1Hash,
+                encodedBytes)
+            } catch {
+              case _: java.net.MalformedURLException =&gt; () // skip invalid URL
+              case _: Throwable =&gt; () // skip other per-record issues
+            }
+          }
+          out.iterator
+        })
+
+<span class="fc" id="L470">      val schema = new StructType()</span>
+<span class="fc" id="L471">        .add(StructField(&quot;crawl_date&quot;, StringType, true))</span>
+<span class="fc" id="L472">        .add(StructField(&quot;last_modified_date&quot;, StringType, true))</span>
+<span class="fc" id="L473">        .add(StructField(&quot;url&quot;, StringType, true))</span>
+<span class="fc" id="L474">        .add(StructField(&quot;filename&quot;, StringType, true))</span>
+<span class="fc" id="L475">        .add(StructField(&quot;extension&quot;, StringType, true))</span>
+<span class="fc" id="L476">        .add(StructField(&quot;mime_type_web_server&quot;, StringType, true))</span>
+<span class="fc" id="L477">        .add(StructField(&quot;mime_type_tika&quot;, StringType, true))</span>
+<span class="fc" id="L478">        .add(StructField(&quot;md5&quot;, StringType, true))</span>
+<span class="fc" id="L479">        .add(StructField(&quot;sha1&quot;, StringType, true))</span>
+<span class="fc" id="L480">        .add(StructField(&quot;bytes&quot;, StringType, true))</span>
+
+<span class="fc" id="L482">      val sqlContext = SparkSession.builder();</span>
+<span class="fc" id="L483">      sqlContext.getOrCreate().createDataFrame(records, schema)</span>
+    }
+
+    /* Extract video bytes and video metadata. */
+    def videos(): DataFrame = {
+<span class="fc" id="L488">      val records = rdd</span>
+<span class="fc" id="L489">        .map(r =&gt; (r, (DetectMimeTypeTika(r.getBinaryBytes))))</span>
+<span class="fc" id="L490">        .filter(r =&gt; r._2.startsWith(&quot;video/&quot;))</span>
+<span class="fc" id="L491">        .mapPartitions(iter =&gt; {</span>
+          val out = scala.collection.mutable.ArrayBuffer.empty[Row]
+          iter.foreach { r =&gt;
+            try {
+              val bytes = r._1.getBinaryBytes
+              val md5Hash =
+                new String(Hex.encodeHex(MessageDigest.getInstance(&quot;MD5&quot;).digest(bytes)))
+              val sha1Hash =
+                new String(Hex.encodeHex(MessageDigest.getInstance(&quot;SHA1&quot;).digest(bytes)))
+              val encodedBytes = Base64.getEncoder.encodeToString(bytes)
+              val url = new URL(r._1.getUrl)
+              val filename = FilenameUtils.getName(url.getPath())
+              val extension = GetExtensionMIME(url.getPath(), r._2)
+              out += Row(
+                r._1.getCrawlDate,
+                CovertLastModifiedDate(r._1.getLastModified),
+                r._1.getUrl,
+                filename,
+                extension,
+                r._1.getMimeType,
+                r._2,
+                md5Hash,
+                sha1Hash,
+                encodedBytes)
+            } catch {
+              case _: java.net.MalformedURLException =&gt; () // skip invalid URL
+              case _: Throwable =&gt; () // skip other per-record issues
+            }
+          }
+          out.iterator
+        })
+
+<span class="fc" id="L523">      val schema = new StructType()</span>
+<span class="fc" id="L524">        .add(StructField(&quot;crawl_date&quot;, StringType, true))</span>
+<span class="fc" id="L525">        .add(StructField(&quot;last_modified_date&quot;, StringType, true))</span>
+<span class="fc" id="L526">        .add(StructField(&quot;url&quot;, StringType, true))</span>
+<span class="fc" id="L527">        .add(StructField(&quot;filename&quot;, StringType, true))</span>
+<span class="fc" id="L528">        .add(StructField(&quot;extension&quot;, StringType, true))</span>
+<span class="fc" id="L529">        .add(StructField(&quot;mime_type_web_server&quot;, StringType, true))</span>
+<span class="fc" id="L530">        .add(StructField(&quot;mime_type_tika&quot;, StringType, true))</span>
+<span class="fc" id="L531">        .add(StructField(&quot;md5&quot;, StringType, true))</span>
+<span class="fc" id="L532">        .add(StructField(&quot;sha1&quot;, StringType, true))</span>
+<span class="fc" id="L533">        .add(StructField(&quot;bytes&quot;, StringType, true))</span>
+
+<span class="fc" id="L535">      val sqlContext = SparkSession.builder();</span>
+<span class="fc" id="L536">      sqlContext.getOrCreate().createDataFrame(records, schema)</span>
+    }
+
+    /* Extract spreadsheet bytes and spreadsheet metadata. */
+    def spreadsheets(): DataFrame = {
+<span class="fc" id="L541">      val records = rdd</span>
+<span class="fc" id="L542">        .map(r =&gt; (r, (DetectMimeTypeTika(r.getBinaryBytes))))</span>
+<span class="fc" id="L543">        .filter(r =&gt;</span>
+          (r._2 == &quot;application/vnd.ms-excel&quot;
+            || r._2 == &quot;application/vnd.ms-excel.workspace.3&quot;
+            || r._2 == &quot;application/vnd.ms-excel.workspace.4&quot;
+            || r._2 == &quot;application/vnd.ms-excel.sheet.2&quot;
+            || r._2 == &quot;application/vnd.ms-excel.sheet.3&quot;
+            || r._2 == &quot;application/vnd.ms-excel.sheet.3&quot;
+            || r._2 == &quot;application/vnd.ms-excel.addin.macroenabled.12&quot;
+            || r._2 == &quot;application/vnd.ms-excel.sheet.binary.macroenabled.12&quot;
+            || r._2 == &quot;application/vnd.ms-excel.sheet.macroenabled.12&quot;
+            || r._2 == &quot;application/vnd.ms-excel.template.macroenabled.12&quot;
+            || r._2 == &quot;application/vnd.ms-spreadsheetml&quot;
+            || r._2 == &quot;application/vnd.openxmlformats-officedocument.spreadsheetml.template&quot;
+            || r._2 == &quot;application/vnd.openxmlformats-officedocument.spreadsheetml.sheet&quot;
+            || r._2 == &quot;application/x-vnd.oasis.opendocument.spreadsheet-template&quot;
+            || r._2 == &quot;application/vnd.oasis.opendocument.spreadsheet-template&quot;
+            || r._2 == &quot;application/vnd.oasis.opendocument.spreadsheet&quot;
+            || r._2 == &quot;application/x-vnd.oasis.opendocument.spreadsheet&quot;
+            || r._2 == &quot;application/x-tika-msworks-spreadsheet&quot;
+            || r._2 == &quot;application/vnd.lotus-1-2-3&quot;
+            || r._2 == &quot;text/csv&quot; // future versions of Tika?
+            || r._2 == &quot;text/tab-separated-values&quot; // &quot; &quot;
+            || r._1.getMimeType == &quot;text/csv&quot;
+            || r._1.getMimeType == &quot;text/tab-separated-values&quot;)
+            || ((r._1.getUrl.toLowerCase.endsWith(&quot;.csv&quot;)
+              || r._1.getUrl.toLowerCase.endsWith(&quot;.tsv&quot;))
+              &amp;&amp; r._2 == &quot;text/plain&quot;))
+<span class="fc" id="L570">        .mapPartitions(iter =&gt; {</span>
+          val out = scala.collection.mutable.ArrayBuffer.empty[Row]
+          iter.foreach { r =&gt;
+            try {
+              val bytes = r._1.getBinaryBytes
+              val md5Hash =
+                new String(Hex.encodeHex(MessageDigest.getInstance(&quot;MD5&quot;).digest(bytes)))
+              val sha1Hash =
+                new String(Hex.encodeHex(MessageDigest.getInstance(&quot;SHA1&quot;).digest(bytes)))
+              val encodedBytes = Base64.getEncoder.encodeToString(bytes)
+              val url = new URL(r._1.getUrl)
+              val filename = FilenameUtils.getName(url.getPath())
+              var mimeType = r._2
+              if (mimeType == &quot;text/plain&quot;) {
+                if (r._1.getUrl.toLowerCase.endsWith(&quot;.csv&quot;)) {
+                  mimeType = &quot;test/csv&quot;
+                } else if (r._1.getUrl.toLowerCase.endsWith(&quot;.tsv&quot;)) {
+                  mimeType = &quot;text/tab-separated-values&quot;
+                }
+              }
+              val extension = GetExtensionMIME(url.getPath(), mimeType)
+              out += Row(
+                r._1.getCrawlDate,
+                CovertLastModifiedDate(r._1.getLastModified),
+                r._1.getUrl,
+                filename,
+                extension,
+                r._1.getMimeType,
+                r._2,
+                md5Hash,
+                sha1Hash,
+                encodedBytes)
+            } catch {
+              case _: java.net.MalformedURLException =&gt; () // skip invalid URL
+              case _: Throwable =&gt; () // skip other per-record issues
+            }
+          }
+          out.iterator
+        })
+
+<span class="fc" id="L610">      val schema = new StructType()</span>
+<span class="fc" id="L611">        .add(StructField(&quot;crawl_date&quot;, StringType, true))</span>
+<span class="fc" id="L612">        .add(StructField(&quot;last_modified_date&quot;, StringType, true))</span>
+<span class="fc" id="L613">        .add(StructField(&quot;url&quot;, StringType, true))</span>
+<span class="fc" id="L614">        .add(StructField(&quot;filename&quot;, StringType, true))</span>
+<span class="fc" id="L615">        .add(StructField(&quot;extension&quot;, StringType, true))</span>
+<span class="fc" id="L616">        .add(StructField(&quot;mime_type_web_server&quot;, StringType, true))</span>
+<span class="fc" id="L617">        .add(StructField(&quot;mime_type_tika&quot;, StringType, true))</span>
+<span class="fc" id="L618">        .add(StructField(&quot;md5&quot;, StringType, true))</span>
+<span class="fc" id="L619">        .add(StructField(&quot;sha1&quot;, StringType, true))</span>
+<span class="fc" id="L620">        .add(StructField(&quot;bytes&quot;, StringType, true))</span>
+
+<span class="fc" id="L622">      val sqlContext = SparkSession.builder();</span>
+<span class="fc" id="L623">      sqlContext.getOrCreate().createDataFrame(records, schema)</span>
+    }
+
+    /* Extract presentation program bytes and presentation program metadata. */
+    def presentationProgramFiles(): DataFrame = {
+<span class="fc" id="L628">      val records = rdd</span>
+<span class="fc" id="L629">        .map(r =&gt; (r, (DetectMimeTypeTika(r.getBinaryBytes))))</span>
+<span class="fc" id="L630">        .filter(r =&gt;</span>
+          r._2 == &quot;application/vnd.ms-powerpoint&quot;
+            || r._2 == &quot;application/vnd.apple.keynote&quot;
+            || r._2 == &quot;application/vnd.openxmlformats-officedocument.presentationml.presentation&quot;
+            || r._2 == &quot;application/vnd.oasis.opendocument.presentation&quot;
+            || r._2 == &quot;application/vnd.oasis.opendocument.presentation-template&quot;
+            || r._2 == &quot;application/vnd.sun.xml.impress&quot;
+            || r._2 == &quot;application/vnd.sun.xml.impress.template&quot;
+            || r._2 == &quot;application/vnd.stardivision.impress&quot;
+            || r._2 == &quot;application/x-starimpress&quot;
+            || r._2 == &quot;application/vnd.ms-powerpoint.addin.macroEnabled.12&quot;
+            || r._2 == &quot;application/vnd.ms-powerpoint.presentation.macroEnabled.12&quot;
+            || r._2 == &quot;application/vnd.ms-powerpoint.slide.macroEnabled.12&quot;
+            || r._2 == &quot;application/vnd.ms-powerpoint.slideshow.macroEnabled.12&quot;
+            || r._2 == &quot;application/vnd.ms-powerpoint.template.macroEnabled.12&quot;)
+<span class="fc" id="L645">        .mapPartitions(iter =&gt; {</span>
+          val out = scala.collection.mutable.ArrayBuffer.empty[Row]
+          iter.foreach { r =&gt;
+            try {
+              val bytes = r._1.getBinaryBytes
+              val md5Hash =
+                new String(Hex.encodeHex(MessageDigest.getInstance(&quot;MD5&quot;).digest(bytes)))
+              val sha1Hash =
+                new String(Hex.encodeHex(MessageDigest.getInstance(&quot;SHA1&quot;).digest(bytes)))
+              val encodedBytes = Base64.getEncoder.encodeToString(bytes)
+              val url = new URL(r._1.getUrl)
+              val filename = FilenameUtils.getName(url.getPath())
+              val extension = GetExtensionMIME(url.getPath(), r._2)
+              out += Row(
+                r._1.getCrawlDate,
+                CovertLastModifiedDate(r._1.getLastModified),
+                r._1.getUrl,
+                filename,
+                extension,
+                r._1.getMimeType,
+                r._2,
+                md5Hash,
+                sha1Hash,
+                encodedBytes)
+            } catch {
+              case _: java.net.MalformedURLException =&gt; () // skip invalid URL
+              case _: Throwable =&gt; () // skip other per-record issues
+            }
+          }
+          out.iterator
+        })
+
+<span class="fc" id="L677">      val schema = new StructType()</span>
+<span class="fc" id="L678">        .add(StructField(&quot;crawl_date&quot;, StringType, true))</span>
+<span class="fc" id="L679">        .add(StructField(&quot;last_modified_date&quot;, StringType, true))</span>
+<span class="fc" id="L680">        .add(StructField(&quot;url&quot;, StringType, true))</span>
+<span class="fc" id="L681">        .add(StructField(&quot;filename&quot;, StringType, true))</span>
+<span class="fc" id="L682">        .add(StructField(&quot;extension&quot;, StringType, true))</span>
+<span class="fc" id="L683">        .add(StructField(&quot;mime_type_web_server&quot;, StringType, true))</span>
+<span class="fc" id="L684">        .add(StructField(&quot;mime_type_tika&quot;, StringType, true))</span>
+<span class="fc" id="L685">        .add(StructField(&quot;md5&quot;, StringType, true))</span>
+<span class="fc" id="L686">        .add(StructField(&quot;sha1&quot;, StringType, true))</span>
+<span class="fc" id="L687">        .add(StructField(&quot;bytes&quot;, StringType, true))</span>
+
+<span class="fc" id="L689">      val sqlContext = SparkSession.builder();</span>
+<span class="fc" id="L690">      sqlContext.getOrCreate().createDataFrame(records, schema)</span>
+    }
+
+    /* Extract word processor bytes and word processor metadata. */
+    def wordProcessorFiles(): DataFrame = {
+<span class="fc" id="L695">      val records = rdd</span>
+<span class="fc" id="L696">        .map(r =&gt; (r, (DetectMimeTypeTika(r.getBinaryBytes))))</span>
+<span class="fc" id="L697">        .filter(r =&gt;</span>
+          r._2 == &quot;application/vnd.lotus-wordpro&quot;
+            || r._2 == &quot;application/vnd.kde.kword&quot;
+            || r._2 == &quot;application/vnd.ms-word.document.macroEnabled.12&quot;
+            || r._2 == &quot;application/vnd.ms-word.template.macroEnabled.12&quot;
+            || r._2 == &quot;application/vnd.oasis.opendocument.text&quot;
+            || r._2 == &quot;application/vnd.openxmlformats-officedocument.wordprocessingml.comments+xml&quot;
+            || r._2 == &quot;application/vnd.openxmlformats-officedocument.wordprocessingml.document&quot;
+            || r._2 == &quot;application/vnd.openxmlformats-officedocument.wordprocessingml.document.glossary+xml&quot;
+            || r._2 == &quot;application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml&quot;
+            || r._2 == &quot;application/vnd.wordperfect&quot;
+            || r._2 == &quot;application/wordperfect5.1&quot;
+            || r._2 == &quot;application/msword&quot;
+            || r._2 == &quot;application/vnd.ms-word.document.macroEnabled.12&quot;
+            || r._2 == &quot;application/vnd.ms-word.template.macroEnabled.12&quot;
+            || r._2 == &quot;application/vnd.apple.pages&quot;
+            || r._2 == &quot;application/macwriteii&quot;
+            || r._2 == &quot;application/vnd.ms-works&quot;
+            || r._2 == &quot;application/rtf&quot;)
+<span class="fc" id="L716">        .mapPartitions(iter =&gt; {</span>
+          val out = scala.collection.mutable.ArrayBuffer.empty[Row]
+          iter.foreach { r =&gt;
+            try {
+              val bytes = r._1.getBinaryBytes
+              val md5Hash =
+                new String(Hex.encodeHex(MessageDigest.getInstance(&quot;MD5&quot;).digest(bytes)))
+              val sha1Hash =
+                new String(Hex.encodeHex(MessageDigest.getInstance(&quot;SHA1&quot;).digest(bytes)))
+              val encodedBytes = Base64.getEncoder.encodeToString(bytes)
+              val url = new URL(r._1.getUrl)
+              val filename = FilenameUtils.getName(url.getPath())
+              val extension = GetExtensionMIME(url.getPath(), r._2)
+              out += Row(
+                r._1.getCrawlDate,
+                CovertLastModifiedDate(r._1.getLastModified),
+                r._1.getUrl,
+                filename,
+                extension,
+                r._1.getMimeType,
+                r._2,
+                md5Hash,
+                sha1Hash,
+                encodedBytes)
+            } catch {
+              case _: java.net.MalformedURLException =&gt; () // skip invalid URL
+              case _: Throwable =&gt; () // skip other per-record issues
+            }
+          }
+          out.iterator
+        })
+
+<span class="fc" id="L748">      val schema = new StructType()</span>
+<span class="fc" id="L749">        .add(StructField(&quot;crawl_date&quot;, StringType, true))</span>
+<span class="fc" id="L750">        .add(StructField(&quot;last_modified_date&quot;, StringType, true))</span>
+<span class="fc" id="L751">        .add(StructField(&quot;url&quot;, StringType, true))</span>
+<span class="fc" id="L752">        .add(StructField(&quot;filename&quot;, StringType, true))</span>
+<span class="fc" id="L753">        .add(StructField(&quot;extension&quot;, StringType, true))</span>
+<span class="fc" id="L754">        .add(StructField(&quot;mime_type_web_server&quot;, StringType, true))</span>
+<span class="fc" id="L755">        .add(StructField(&quot;mime_type_tika&quot;, StringType, true))</span>
+<span class="fc" id="L756">        .add(StructField(&quot;md5&quot;, StringType, true))</span>
+<span class="fc" id="L757">        .add(StructField(&quot;sha1&quot;, StringType, true))</span>
+<span class="fc" id="L758">        .add(StructField(&quot;bytes&quot;, StringType, true))</span>
+
+<span class="fc" id="L760">      val sqlContext = SparkSession.builder();</span>
+<span class="fc" id="L761">      sqlContext.getOrCreate().createDataFrame(records, schema)</span>
+    }
+
+    /* Extract css. */
+    def css(): DataFrame = {
+<span class="fc" id="L766">      val records = rdd</span>
+<span class="fc" id="L767">        .map(r =&gt; (r, (r.getMimeType)))</span>
+<span class="fc" id="L768">        .filter(r =&gt; r._2 == &quot;text/css&quot;)</span>
+<span class="fc" id="L769">        .mapPartitions(iter =&gt; {</span>
+          val out = scala.collection.mutable.ArrayBuffer.empty[Row]
+          iter.foreach { r =&gt;
+            try {
+              val bytes = r._1.getBinaryBytes
+              val md5Hash =
+                new String(Hex.encodeHex(MessageDigest.getInstance(&quot;MD5&quot;).digest(bytes)))
+              val sha1Hash =
+                new String(Hex.encodeHex(MessageDigest.getInstance(&quot;SHA1&quot;).digest(bytes)))
+              val url = new URL(r._1.getUrl)
+              val filename = FilenameUtils.getName(url.getPath())
+              val extension = GetExtensionMIME(url.getPath(), r._2)
+              out += Row(
+                r._1.getCrawlDate,
+                CovertLastModifiedDate(r._1.getLastModified),
+                r._1.getUrl,
+                filename,
+                extension,
+                r._1.getMimeType,
+                DetectMimeTypeTika(r._1.getBinaryBytes),
+                md5Hash,
+                sha1Hash,
+                RemoveHTTPHeader(r._1.getContentString))
+            } catch {
+              case _: java.net.MalformedURLException =&gt; () // skip invalid URL
+              case _: Throwable =&gt; () // skip other per-record issues
+            }
+          }
+          out.iterator
+        })
+
+<span class="fc" id="L800">      val schema = new StructType()</span>
+<span class="fc" id="L801">        .add(StructField(&quot;crawl_date&quot;, StringType, true))</span>
+<span class="fc" id="L802">        .add(StructField(&quot;last_modified_date&quot;, StringType, true))</span>
+<span class="fc" id="L803">        .add(StructField(&quot;url&quot;, StringType, true))</span>
+<span class="fc" id="L804">        .add(StructField(&quot;filename&quot;, StringType, true))</span>
+<span class="fc" id="L805">        .add(StructField(&quot;extension&quot;, StringType, true))</span>
+<span class="fc" id="L806">        .add(StructField(&quot;mime_type_web_server&quot;, StringType, true))</span>
+<span class="fc" id="L807">        .add(StructField(&quot;mime_type_tika&quot;, StringType, true))</span>
+<span class="fc" id="L808">        .add(StructField(&quot;md5&quot;, StringType, true))</span>
+<span class="fc" id="L809">        .add(StructField(&quot;sha1&quot;, StringType, true))</span>
+<span class="fc" id="L810">        .add(StructField(&quot;content&quot;, StringType, true))</span>
+
+<span class="fc" id="L812">      val sqlContext = SparkSession.builder();</span>
+<span class="fc" id="L813">      sqlContext.getOrCreate().createDataFrame(records, schema)</span>
+    }
+
+    /* Extract html. */
+    def html(): DataFrame = {
+<span class="fc" id="L818">      val records = rdd</span>
+<span class="fc" id="L819">        .map(r =&gt; (r, (r.getMimeType)))</span>
+<span class="fc" id="L820">        .filter(r =&gt; r._2 == &quot;text/html&quot;)</span>
+<span class="fc" id="L821">        .mapPartitions(iter =&gt; {</span>
+          val out = scala.collection.mutable.ArrayBuffer.empty[Row]
+          iter.foreach { r =&gt;
+            try {
+              val bytes = r._1.getBinaryBytes
+              val md5Hash =
+                new String(Hex.encodeHex(MessageDigest.getInstance(&quot;MD5&quot;).digest(bytes)))
+              val sha1Hash =
+                new String(Hex.encodeHex(MessageDigest.getInstance(&quot;SHA1&quot;).digest(bytes)))
+              val url = new URL(r._1.getUrl)
+              val filename = FilenameUtils.getName(url.getPath())
+              val extension = GetExtensionMIME(url.getPath(), r._2)
+              out += Row(
+                r._1.getCrawlDate,
+                CovertLastModifiedDate(r._1.getLastModified),
+                r._1.getUrl,
+                filename,
+                extension,
+                r._1.getMimeType,
+                DetectMimeTypeTika(r._1.getBinaryBytes),
+                md5Hash,
+                sha1Hash,
+                RemoveHTTPHeader(r._1.getContentString))
+            } catch {
+              case _: java.net.MalformedURLException =&gt; () // skip invalid URL
+              case _: Throwable =&gt; () // skip other per-record issues
+            }
+          }
+          out.iterator
+        })
+
+<span class="fc" id="L852">      val schema = new StructType()</span>
+<span class="fc" id="L853">        .add(StructField(&quot;crawl_date&quot;, StringType, true))</span>
+<span class="fc" id="L854">        .add(StructField(&quot;last_modified_date&quot;, StringType, true))</span>
+<span class="fc" id="L855">        .add(StructField(&quot;url&quot;, StringType, true))</span>
+<span class="fc" id="L856">        .add(StructField(&quot;filename&quot;, StringType, true))</span>
+<span class="fc" id="L857">        .add(StructField(&quot;extension&quot;, StringType, true))</span>
+<span class="fc" id="L858">        .add(StructField(&quot;mime_type_web_server&quot;, StringType, true))</span>
+<span class="fc" id="L859">        .add(StructField(&quot;mime_type_tika&quot;, StringType, true))</span>
+<span class="fc" id="L860">        .add(StructField(&quot;md5&quot;, StringType, true))</span>
+<span class="fc" id="L861">        .add(StructField(&quot;sha1&quot;, StringType, true))</span>
+<span class="fc" id="L862">        .add(StructField(&quot;content&quot;, StringType, true))</span>
+
+<span class="fc" id="L864">      val sqlContext = SparkSession.builder();</span>
+<span class="fc" id="L865">      sqlContext.getOrCreate().createDataFrame(records, schema)</span>
+    }
+
+    /* Extract javascript. */
+    def js(): DataFrame = {
+<span class="fc" id="L870">      val records = rdd</span>
+<span class="fc" id="L871">        .map(r =&gt; (r, (r.getMimeType)))</span>
+<span class="fc" id="L872">        .filter(r =&gt; r._2.contains(&quot;javascript&quot;))</span>
+<span class="fc" id="L873">        .mapPartitions(iter =&gt; {</span>
+          val out = scala.collection.mutable.ArrayBuffer.empty[Row]
+          iter.foreach { r =&gt;
+            try {
+              val bytes = r._1.getBinaryBytes
+              val md5Hash =
+                new String(Hex.encodeHex(MessageDigest.getInstance(&quot;MD5&quot;).digest(bytes)))
+              val sha1Hash =
+                new String(Hex.encodeHex(MessageDigest.getInstance(&quot;SHA1&quot;).digest(bytes)))
+              val url = new URL(r._1.getUrl)
+              val filename = FilenameUtils.getName(url.getPath())
+              val extension = GetExtensionMIME(url.getPath(), r._2)
+              out += Row(
+                r._1.getCrawlDate,
+                CovertLastModifiedDate(r._1.getLastModified),
+                r._1.getUrl,
+                filename,
+                extension,
+                r._1.getMimeType,
+                DetectMimeTypeTika(r._1.getBinaryBytes),
+                md5Hash,
+                sha1Hash,
+                RemoveHTTPHeader(r._1.getContentString))
+            } catch {
+              case _: java.net.MalformedURLException =&gt; () // skip invalid URL
+              case _: Throwable =&gt; () // skip other per-record issues
+            }
+          }
+          out.iterator
+        })
+
+<span class="fc" id="L904">      val schema = new StructType()</span>
+<span class="fc" id="L905">        .add(StructField(&quot;crawl_date&quot;, StringType, true))</span>
+<span class="fc" id="L906">        .add(StructField(&quot;last_modified_date&quot;, StringType, true))</span>
+<span class="fc" id="L907">        .add(StructField(&quot;url&quot;, StringType, true))</span>
+<span class="fc" id="L908">        .add(StructField(&quot;filename&quot;, StringType, true))</span>
+<span class="fc" id="L909">        .add(StructField(&quot;extension&quot;, StringType, true))</span>
+<span class="fc" id="L910">        .add(StructField(&quot;mime_type_web_server&quot;, StringType, true))</span>
+<span class="fc" id="L911">        .add(StructField(&quot;mime_type_tika&quot;, StringType, true))</span>
+<span class="fc" id="L912">        .add(StructField(&quot;md5&quot;, StringType, true))</span>
+<span class="fc" id="L913">        .add(StructField(&quot;sha1&quot;, StringType, true))</span>
+<span class="fc" id="L914">        .add(StructField(&quot;content&quot;, StringType, true))</span>
+
+<span class="fc" id="L916">      val sqlContext = SparkSession.builder();</span>
+<span class="fc" id="L917">      sqlContext.getOrCreate().createDataFrame(records, schema)</span>
+    }
+
+    /* Extract json. */
+    def json(): DataFrame = {
+<span class="fc" id="L922">      val records = rdd</span>
+<span class="fc" id="L923">        .map(r =&gt; (r, (r.getMimeType)))</span>
+<span class="fc" id="L924">        .filter(r =&gt; r._2.contains(&quot;json&quot;))</span>
+<span class="fc" id="L925">        .mapPartitions(iter =&gt; {</span>
+          val out = scala.collection.mutable.ArrayBuffer.empty[Row]
+          iter.foreach { r =&gt;
+            try {
+              val bytes = r._1.getBinaryBytes
+              val md5Hash =
+                new String(Hex.encodeHex(MessageDigest.getInstance(&quot;MD5&quot;).digest(bytes)))
+              val sha1Hash =
+                new String(Hex.encodeHex(MessageDigest.getInstance(&quot;SHA1&quot;).digest(bytes)))
+              val url = new URL(r._1.getUrl)
+              val filename = FilenameUtils.getName(url.getPath())
+              val extension = GetExtensionMIME(url.getPath(), r._2)
+              out += Row(
+                r._1.getCrawlDate,
+                CovertLastModifiedDate(r._1.getLastModified),
+                r._1.getUrl,
+                filename,
+                extension,
+                r._1.getMimeType,
+                DetectMimeTypeTika(r._1.getBinaryBytes),
+                md5Hash,
+                sha1Hash,
+                RemoveHTTPHeader(r._1.getContentString))
+            } catch {
+              case _: java.net.MalformedURLException =&gt; () // skip invalid URL
+              case _: Throwable =&gt; () // skip other per-record issues
+            }
+          }
+          out.iterator
+        })
+
+<span class="fc" id="L956">      val schema = new StructType()</span>
+<span class="fc" id="L957">        .add(StructField(&quot;crawl_date&quot;, StringType, true))</span>
+<span class="fc" id="L958">        .add(StructField(&quot;last_modified_date&quot;, StringType, true))</span>
+<span class="fc" id="L959">        .add(StructField(&quot;url&quot;, StringType, true))</span>
+<span class="fc" id="L960">        .add(StructField(&quot;filename&quot;, StringType, true))</span>
+<span class="fc" id="L961">        .add(StructField(&quot;extension&quot;, StringType, true))</span>
+<span class="fc" id="L962">        .add(StructField(&quot;mime_type_web_server&quot;, StringType, true))</span>
+<span class="fc" id="L963">        .add(StructField(&quot;mime_type_tika&quot;, StringType, true))</span>
+<span class="fc" id="L964">        .add(StructField(&quot;md5&quot;, StringType, true))</span>
+<span class="fc" id="L965">        .add(StructField(&quot;sha1&quot;, StringType, true))</span>
+<span class="fc" id="L966">        .add(StructField(&quot;content&quot;, StringType, true))</span>
+
+<span class="fc" id="L968">      val sqlContext = SparkSession.builder();</span>
+<span class="fc" id="L969">      sqlContext.getOrCreate().createDataFrame(records, schema)</span>
+    }
+
+    /* Extract plain text. */
+    def plainText(): DataFrame = {
+<span class="fc" id="L974">      val records = rdd</span>
+<span class="fc" id="L975">        .map(r =&gt; (r, (r.getMimeType), (DetectMimeTypeTika(r.getBinaryBytes))))</span>
+<span class="fc" id="L976">        .filter(r =&gt; r._2 == &quot;text/plain&quot;)</span>
+<span class="fc" id="L977">        .filter(r =&gt; r._3 == &quot;text/plain&quot;)</span>
+<span class="fc" id="L978">        .mapPartitions(iter =&gt; {</span>
+          val out = scala.collection.mutable.ArrayBuffer.empty[Row]
+          iter.foreach { r =&gt;
+            try {
+              val bytes = r._1.getBinaryBytes
+              val md5Hash =
+                new String(Hex.encodeHex(MessageDigest.getInstance(&quot;MD5&quot;).digest(bytes)))
+              val sha1Hash =
+                new String(Hex.encodeHex(MessageDigest.getInstance(&quot;SHA1&quot;).digest(bytes)))
+              val url = new URL(r._1.getUrl)
+              val filename = FilenameUtils.getName(url.getPath())
+              val extension = GetExtensionMIME(url.getPath(), r._2)
+              out += Row(
+                r._1.getCrawlDate,
+                CovertLastModifiedDate(r._1.getLastModified),
+                r._1.getUrl,
+                filename,
+                extension,
+                r._1.getMimeType,
+                r._3,
+                md5Hash,
+                sha1Hash,
+                RemoveHTTPHeader(r._1.getContentString))
+            } catch {
+              case _: java.net.MalformedURLException =&gt; () // skip invalid URL
+              case _: Throwable =&gt; () // skip other per-record issues
+            }
+          }
+          out.iterator
+        })
+
+<span class="fc" id="L1009">      val schema = new StructType()</span>
+<span class="fc" id="L1010">        .add(StructField(&quot;crawl_date&quot;, StringType, true))</span>
+<span class="fc" id="L1011">        .add(StructField(&quot;last_modified_date&quot;, StringType, true))</span>
+<span class="fc" id="L1012">        .add(StructField(&quot;url&quot;, StringType, true))</span>
+<span class="fc" id="L1013">        .add(StructField(&quot;filename&quot;, StringType, true))</span>
+<span class="fc" id="L1014">        .add(StructField(&quot;extension&quot;, StringType, true))</span>
+<span class="fc" id="L1015">        .add(StructField(&quot;mime_type_web_server&quot;, StringType, true))</span>
+<span class="fc" id="L1016">        .add(StructField(&quot;mime_type_tika&quot;, StringType, true))</span>
+<span class="fc" id="L1017">        .add(StructField(&quot;md5&quot;, StringType, true))</span>
+<span class="fc" id="L1018">        .add(StructField(&quot;sha1&quot;, StringType, true))</span>
+<span class="fc" id="L1019">        .add(StructField(&quot;content&quot;, StringType, true))</span>
+
+<span class="fc" id="L1021">      val sqlContext = SparkSession.builder();</span>
+<span class="fc" id="L1022">      sqlContext.getOrCreate().createDataFrame(records, schema)</span>
+    }
+
+    /* Extract xml. */
+    def xml(): DataFrame = {
+<span class="fc" id="L1027">      val records = rdd</span>
+<span class="fc" id="L1028">        .map(r =&gt; (r, (r.getMimeType)))</span>
+<span class="fc" id="L1029">        .filter(r =&gt; r._2.contains(&quot;xml&quot;))</span>
+<span class="fc" id="L1030">        .mapPartitions(iter =&gt; {</span>
+          val out = scala.collection.mutable.ArrayBuffer.empty[Row]
+          iter.foreach { r =&gt;
+            try {
+              val bytes = r._1.getBinaryBytes
+              val md5Hash =
+                new String(Hex.encodeHex(MessageDigest.getInstance(&quot;MD5&quot;).digest(bytes)))
+              val sha1Hash =
+                new String(Hex.encodeHex(MessageDigest.getInstance(&quot;SHA1&quot;).digest(bytes)))
+              val url = new URL(r._1.getUrl)
+              val filename = FilenameUtils.getName(url.getPath())
+              val extension = GetExtensionMIME(url.getPath(), r._2)
+              out += Row(
+                r._1.getCrawlDate,
+                CovertLastModifiedDate(r._1.getLastModified),
+                r._1.getUrl,
+                filename,
+                extension,
+                r._1.getMimeType,
+                DetectMimeTypeTika(r._1.getBinaryBytes),
+                md5Hash,
+                sha1Hash,
+                RemoveHTTPHeader(r._1.getContentString))
+            } catch {
+              case _: java.net.MalformedURLException =&gt; () // skip invalid URL
+              case _: Throwable =&gt; () // skip other per-record issues
+            }
+          }
+          out.iterator
+        })
+
+<span class="fc" id="L1061">      val schema = new StructType()</span>
+<span class="fc" id="L1062">        .add(StructField(&quot;crawl_date&quot;, StringType, true))</span>
+<span class="fc" id="L1063">        .add(StructField(&quot;last_modified_date&quot;, StringType, true))</span>
+<span class="fc" id="L1064">        .add(StructField(&quot;url&quot;, StringType, true))</span>
+<span class="fc" id="L1065">        .add(StructField(&quot;filename&quot;, StringType, true))</span>
+<span class="fc" id="L1066">        .add(StructField(&quot;extension&quot;, StringType, true))</span>
+<span class="fc" id="L1067">        .add(StructField(&quot;mime_type_web_server&quot;, StringType, true))</span>
+<span class="fc" id="L1068">        .add(StructField(&quot;mime_type_tika&quot;, StringType, true))</span>
+<span class="fc" id="L1069">        .add(StructField(&quot;md5&quot;, StringType, true))</span>
+<span class="fc" id="L1070">        .add(StructField(&quot;sha1&quot;, StringType, true))</span>
+<span class="fc" id="L1071">        .add(StructField(&quot;content&quot;, StringType, true))</span>
+
+<span class="fc" id="L1073">      val sqlContext = SparkSession.builder();</span>
+<span class="fc" id="L1074">      sqlContext.getOrCreate().createDataFrame(records, schema)</span>
+    }
+
+    /** Removes all data except images. */
+    def keepImages(): RDD[ArchiveRecord] = {
+<span class="fc" id="L1079">      rdd.filter(r =&gt;</span>
+        r.getCrawlDate != null
+          &amp;&amp; DetectMimeTypeTika(r.getBinaryBytes).startsWith(&quot;image/&quot;))
+    }
+
+    /**
+     * Removes all data but selected mimeTypes specified.
+     *
+     * @param mimeTypes
+     *   a list of Mime Types
+     */
+    def keepMimeTypes(mimeTypes: Set[String]): RDD[ArchiveRecord] = {
+<span class="fc" id="L1091">      rdd.filter(r =&gt; mimeTypes.contains(r.getMimeType))</span>
+    }
+
+    /**
+     * Removes all data but selected mimeTypes as detected by Tika.
+     *
+     * @param mimeTypes
+     *   a list of Mime Types
+     */
+    def keepMimeTypesTika(mimeTypes: Set[String]): RDD[ArchiveRecord] = {
+<span class="fc" id="L1101">      rdd.filter(r =&gt; mimeTypes.contains(DetectMimeTypeTika(r.getBinaryBytes)))</span>
+    }
+
+    /**
+     * Removes all data that does not have selected HTTP status codes.
+     *
+     * @param statusCodes
+     *   a list of HTTP status codes
+     */
+    def keepHttpStatus(statusCodes: Set[String]): RDD[ArchiveRecord] = {
+<span class="fc" id="L1111">      rdd.filter(r =&gt; statusCodes.contains(r.getHttpStatus))</span>
+    }
+
+    /**
+     * Removes all data that does not have selected date.
+     *
+     * @param dates
+     *   a list of dates
+     * @param component
+     *   the selected DateComponent enum value
+     */
+    def keepDate(
+        dates: List[String],
+<span class="nc" id="L1124">        component: DateComponent = DateComponent.YYYYMMDD): RDD[ArchiveRecord] = {</span>
+<span class="fc" id="L1125">      rdd.filter(r =&gt; dates.contains(ExtractDate(r.getCrawlDate, component)))</span>
+    }
+
+    /**
+     * Removes all data but selected exact URLs.
+     *
+     * @param urls
+     *   a list of URLs to keep
+     */
+    def keepUrls(urls: Set[String]): RDD[ArchiveRecord] = {
+<span class="fc" id="L1135">      rdd.filter(r =&gt; urls.contains(r.getUrl))</span>
+    }
+
+    /**
+     * Removes all data but selected URL patterns.
+     *
+     * @param urlREs
+     *   a list of regular expressions
+     */
+    def keepUrlPatterns(urlREs: Set[Regex]): RDD[ArchiveRecord] = {
+<span class="fc" id="L1145">      rdd.filter(r =&gt;</span>
+        urlREs
+          .map(re =&gt;
+            r.getUrl match {
+              case re() =&gt; true
+              case _ =&gt; false
+            })
+          .exists(identity))
+    }
+
+    /**
+     * Removes all data but selected source domains.
+     *
+     * @param urls
+     *   a list of urls for the source domains
+     */
+    def keepDomains(urls: Set[String]): RDD[ArchiveRecord] = {
+<span class="fc" id="L1162">      val suffixes = ExtractDomain.broadcast(rdd.context)</span>
+<span class="fc" id="L1163">      rdd.filter(r =&gt;</span>
+        urls.contains(ExtractDomain(r.getUrl, suffixes.value).replace(&quot;^\\s*www\\.&quot;, &quot;&quot;)))
+    }
+
+    /**
+     * Removes all data not in selected language.
+     *
+     * @param lang
+     *   a set of ISO 639-2 codes
+     */
+    def keepLanguages(lang: Set[String]): RDD[ArchiveRecord] = {
+<span class="fc" id="L1174">      rdd.filter(r =&gt; lang.contains(DetectLanguage(RemoveHTML(r.getContentString))))</span>
+    }
+
+    /**
+     * Removes all content that does not pass Regular Expression test.
+     *
+     * @param contentREs
+     *   a list of regular expressions to keep
+     */
+    def keepContent(contentREs: Set[Regex]): RDD[ArchiveRecord] = {
+<span class="fc" id="L1184">      rdd.filter(r =&gt;</span>
+        contentREs
+          .map(re =&gt;
+            (re findFirstIn r.getContentString) match {
+              case Some(v) =&gt; true
+              case None =&gt; false
+            })
+          .exists(identity))
+    }
+
+    /**
+     * Filters ArchiveRecord MimeTypes (web server).
+     *
+     * @param mimeTypes
+     *   a list of Mime Types
+     */
+    def discardMimeTypes(mimeTypes: Set[String]): RDD[ArchiveRecord] = {
+<span class="fc" id="L1201">      rdd.filter(r =&gt; !mimeTypes.contains(r.getMimeType))</span>
+    }
+
+    /**
+     * Filters detected MimeTypes (Tika).
+     *
+     * @param mimeTypes
+     *   a list of Mime Types
+     */
+    def discardMimeTypesTika(mimeTypes: Set[String]): RDD[ArchiveRecord] = {
+<span class="fc" id="L1211">      rdd.filter(r =&gt; !mimeTypes.contains(DetectMimeTypeTika(r.getBinaryBytes)))</span>
+    }
+
+    /**
+     * Filters detected dates.
+     *
+     * @param date
+     *   a list of dates
+     */
+    def discardDate(
+        dates: List[String],
+<span class="nc" id="L1222">        component: DateComponent = DateComponent.YYYYMMDD): RDD[ArchiveRecord] = {</span>
+<span class="fc" id="L1223">      rdd.filter(r =&gt; !dates.contains(ExtractDate(r.getCrawlDate, component)))</span>
+    }
+
+    /**
+     * Filters detected URLs.
+     *
+     * @param urls
+     *   a list of urls
+     */
+    def discardUrls(urls: Set[String]): RDD[ArchiveRecord] = {
+<span class="fc" id="L1233">      rdd.filter(r =&gt; !urls.contains(r.getUrl))</span>
+    }
+
+    /**
+     * Filters detected HTTP status codes.
+     *
+     * @param statusCodes
+     *   a list of HTTP status codes
+     */
+    def discardHttpStatus(statusCodes: Set[String]): RDD[ArchiveRecord] = {
+<span class="fc" id="L1243">      rdd.filter(r =&gt; !statusCodes.contains(r.getHttpStatus))</span>
+    }
+
+    /**
+     * Filters detected URL patterns (regex).
+     *
+     * @param urlREs
+     *   a list of Regular expressions
+     */
+    def discardUrlPatterns(urlREs: Set[Regex]): RDD[ArchiveRecord] = {
+<span class="fc" id="L1253">      rdd.filter(r =&gt;</span>
+        !urlREs
+          .map(re =&gt;
+            r.getUrl match {
+              case re() =&gt; true
+              case _ =&gt; false
+            })
+          .exists(identity))
+    }
+
+    /**
+     * Filters detected domains (regex).
+     *
+     * @param urls
+     *   a list of urls for the source domains
+     */
+    def discardDomains(urls: Set[String]): RDD[ArchiveRecord] = {
+<span class="fc" id="L1270">      val suffixes = ExtractDomain.broadcast(rdd.context)</span>
+<span class="fc" id="L1271">      rdd.filter(r =&gt; !urls.contains(ExtractDomain(r.getUrl, suffixes.value)))</span>
+    }
+
+    /**
+     * Filters detected content (regex).
+     *
+     * @param contentREs
+     *   a list of regular expressions
+     */
+    def discardContent(contentREs: Set[Regex]): RDD[ArchiveRecord] = {
+<span class="fc" id="L1281">      rdd.filter(r =&gt;</span>
+        !contentREs
+          .map(re =&gt;
+            (re findFirstIn r.getContentString) match {
+              case Some(v) =&gt; true
+              case None =&gt; false
+            })
+          .exists(identity))
+    }
+
+    /**
+     * Filters detected language.
+     *
+     * @param lang
+     *   a set of ISO 639-2 codes
+     */
+    def discardLanguages(lang: Set[String]): RDD[ArchiveRecord] = {
+<span class="fc" id="L1298">      rdd.filter(r =&gt; !lang.contains(DetectLanguage(RemoveHTML(r.getContentString))))</span>
+    }
+  }
+<span class="fc" id="L1301">}</span>
+</pre><div class="footer"><span class="right">Created with <a href="http://www.jacoco.org/jacoco">JaCoCo</a> 0.8.4.201905082037</span></div></body></html>

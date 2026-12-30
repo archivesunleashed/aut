@@ -1,0 +1,155 @@
+<?xml version="1.0" encoding="UTF-8"?><!DOCTYPE html PUBLIC "-//W3C//DTD XHTML 1.0 Strict//EN" "http://www.w3.org/TR/xhtml1/DTD/xhtml1-strict.dtd"><html xmlns="http://www.w3.org/1999/xhtml" lang="en"><head><meta http-equiv="Content-Type" content="text/html;charset=UTF-8"/><link rel="stylesheet" href="../jacoco-resources/report.css" type="text/css"/><link rel="shortcut icon" href="../jacoco-resources/report.gif" type="image/gif"/><title>ExtractDomain.scala</title><link rel="stylesheet" href="../jacoco-resources/prettify.css" type="text/css"/><script type="text/javascript" src="../jacoco-resources/prettify.js"></script></head><body onload="window['PR_TAB_WIDTH']=4;prettyPrint()"><div class="breadcrumb" id="breadcrumb"><span class="info"><a href="../jacoco-sessions.html" class="el_session">Sessions</a></span><a href="../index.html" class="el_report">Archives Unleashed Toolkit</a> &gt; <a href="index.source.html" class="el_package">io.archivesunleashed.matchbox</a> &gt; <span class="el_source">ExtractDomain.scala</span></div><h1>ExtractDomain.scala</h1><pre class="source lang-java linenums">/*
+ * Copyright © 2017 The Archives Unleashed Project
+ *
+ * Licensed under the Apache License, Version 2.0 (the &quot;License&quot;);
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an &quot;AS IS&quot; BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+package io.archivesunleashed.matchbox
+
+import java.io.IOException
+import java.net.{URI, URL}
+import java.net.http.{HttpClient, HttpRequest, HttpResponse}
+import java.nio.charset.StandardCharsets
+import java.time.Duration
+import org.apache.spark.SparkContext
+import org.apache.spark.broadcast.Broadcast
+
+/** Extracts the host domain name from a full url string. */
+<span class="fc" id="L27">object ExtractDomain {</span>
+<span class="fc" id="L28">  private var suffixesBroadcast: Option[(String, Broadcast[Set[String]])] =</span>
+<span class="fc" id="L29">    None</span>
+
+  /**
+   * Broadcasts the public suffix list once per Spark application.
+   *
+   * `Suffixes` fetches `publicsuffix.org`'s list lazily and caches it per-JVM, so calling
+   * `ExtractDomain(url)` directly inside a Spark transformation makes every executor JVM
+   * independently fetch it over the network the first time it processes a record. Broadcasting it
+   * once from the driver and using the `apply(url, suffixes)` overload below avoids that.
+   *
+   * @param sc
+   *   the active SparkContext
+   * @return
+   *   a broadcast variable containing the public suffix list.
+   */
+  def broadcast(sc: SparkContext): Broadcast[Set[String]] = synchronized {
+<span class="fc" id="L45">    suffixesBroadcast match {</span>
+<span class="pc bpc" id="L46" title="4 of 10 branches missed.">      case Some((appId, bc)) if appId == sc.applicationId =&gt; bc</span>
+      case _ =&gt;
+        // Don't destroy the previous broadcast: only one SparkContext can be active, so its
+        // context is already stopped, and broadcast ids restart at 0 per context, so an async
+        // destroy would remove the new context's broadcast with the same id.
+<span class="fc" id="L51">        val bc = sc.broadcast(Suffixes)</span>
+<span class="fc" id="L52">        suffixesBroadcast = Some((sc.applicationId, bc))</span>
+<span class="fc" id="L53">        bc</span>
+    }
+  }
+
+<span class="fc" id="L57">  private val SuffixListUrl = &quot;https://publicsuffix.org/list/public_suffix_list.dat&quot;</span>
+  // Fetched with java.net.http.HttpClient rather than java.net.URL (e.g. Source.fromURL) on
+  // purpose: Spark SQL installs Hadoop's FsUrlStreamHandlerFactory as the JVM-wide URL handler,
+  // and older Hadoop versions (hadoop-common 2.7.x, which AUT declares) route https:// through
+  // Hadoop's HttpsFileSystem, which itself opens a java.net.URL -- recursing until
+  // StackOverflowError. HttpClient doesn't go through URL stream handlers at all.
+
+<span class="pc bpc" id="L64" title="1 of 4 branches missed.">  lazy val Suffixes: Set[String] = {</span>
+    val client = HttpClient
+<span class="fc" id="L66">      .newBuilder()</span>
+<span class="fc" id="L67">      .connectTimeout(Duration.ofSeconds(30))</span>
+<span class="fc" id="L68">      .followRedirects(HttpClient.Redirect.NORMAL)</span>
+      .build()
+    val request = HttpRequest
+<span class="fc" id="L71">      .newBuilder(URI.create(SuffixListUrl))</span>
+<span class="fc" id="L72">      .timeout(Duration.ofSeconds(60))</span>
+      .GET()
+      .build()
+    val response =
+<span class="fc" id="L76">      client.send(request, HttpResponse.BodyHandlers.ofString(StandardCharsets.UTF_8))</span>
+<span class="pc bpc" id="L77" title="1 of 2 branches missed.">    if (response.statusCode() != 200) {</span>
+<span class="nc" id="L78">      throw new IOException(s&quot;Fetching $SuffixListUrl returned HTTP ${response.statusCode()}&quot;)</span>
+    }
+<span class="fc" id="L80">    response</span>
+<span class="fc" id="L81">      .body()</span>
+      .linesIterator
+<span class="fc" id="L83">      .map(_.trim)</span>
+<span class="fc" id="L84">      .filter(_.nonEmpty)</span>
+<span class="fc" id="L85">      .filter(!_.startsWith(&quot;//&quot;))</span>
+      .toSet
+  }
+
+  /**
+   * Extract source domains from a full url string.
+   *
+   * @param url
+   *   a url as a string
+   * @return
+   *   domain host, source or null if url is null.
+   */
+  def apply(url: String): String = {
+
+<span class="fc" id="L99">    val maybeUrl: Option[URL] = checkUrl(url)</span>
+
+<span class="pc" id="L101">    maybeUrl match {</span>
+
+<span class="fc bfc" id="L103" title="All 2 branches covered.">      case Some(url) =&gt;</span>
+<span class="fc" id="L104">        val host = url.getHost.mkString</span>
+<span class="fc" id="L105">        resolve(host)</span>
+<span class="pc bpc" id="L106" title="1 of 2 branches missed.">      case None =&gt;</span>
+<span class="fc" id="L107">        &quot;&quot;</span>
+    }
+  }
+
+  /**
+   * Extract source domains from a full url string, using a pre-computed public suffix list (e.g.
+   * from `ExtractDomain.broadcast(sc).value`). Prefer this overload over the single-argument
+   * `apply` inside Spark transformations to avoid a redundant network fetch per executor.
+   *
+   * @param url
+   *   a url as a string
+   * @param suffixes
+   *   a public suffix list
+   * @return
+   *   domain host, source or &quot;&quot; if url is invalid.
+   */
+  def apply(url: String, suffixes: Set[String]): String = {
+<span class="pc" id="L124">    checkUrl(url) match {</span>
+<span class="fc bfc" id="L125" title="All 2 branches covered.">      case Some(u) =&gt; resolve(u.getHost.mkString, suffixes)</span>
+<span class="pc bpc" id="L126" title="1 of 2 branches missed.">      case None =&gt; &quot;&quot;</span>
+    }
+  }
+
+<span class="fc" id="L130">  def resolve(host: String): String = resolve(host, Suffixes)</span>
+
+  def resolve(host: String, suffixes: Set[String]): String = {
+<span class="fc" id="L133">    val hostSplit = host.split('.')</span>
+<span class="fc" id="L134">    hostSplit.tails</span>
+<span class="fc" id="L135">      .filter(_.length &gt; 1)</span>
+<span class="fc" id="L136">      .find { domain =&gt;</span>
+        val suffix = domain.tail
+        suffixes.contains(suffix.mkString(&quot;.&quot;)) || (suffix.length &gt; 1 &amp;&amp; {
+          suffixes.contains(&quot;*.&quot; + suffix.tail.mkString(&quot;.&quot;))
+        })
+      }
+<span class="fc" id="L142">      .getOrElse(hostSplit)</span>
+<span class="fc" id="L143">      .mkString(&quot;.&quot;)</span>
+  }
+
+  def checkUrl(url: String): Option[URL] = {
+    try {
+<span class="fc" id="L148">      Some(new URL(url.replace(&quot;\\&quot;, &quot;/&quot;)))</span>
+    } catch {
+      case e: Exception =&gt;
+<span class="fc" id="L151">        None</span>
+    }
+  }
+<span class="fc" id="L154">}</span>
+</pre><div class="footer"><span class="right">Created with <a href="http://www.jacoco.org/jacoco">JaCoCo</a> 0.8.4.201905082037</span></div></body></html>

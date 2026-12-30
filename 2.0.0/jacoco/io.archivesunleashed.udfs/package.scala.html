@@ -1,0 +1,121 @@
+<?xml version="1.0" encoding="UTF-8"?><!DOCTYPE html PUBLIC "-//W3C//DTD XHTML 1.0 Strict//EN" "http://www.w3.org/TR/xhtml1/DTD/xhtml1-strict.dtd"><html xmlns="http://www.w3.org/1999/xhtml" lang="en"><head><meta http-equiv="Content-Type" content="text/html;charset=UTF-8"/><link rel="stylesheet" href="../jacoco-resources/report.css" type="text/css"/><link rel="shortcut icon" href="../jacoco-resources/report.gif" type="image/gif"/><title>package.scala</title><link rel="stylesheet" href="../jacoco-resources/prettify.css" type="text/css"/><script type="text/javascript" src="../jacoco-resources/prettify.js"></script></head><body onload="window['PR_TAB_WIDTH']=4;prettyPrint()"><div class="breadcrumb" id="breadcrumb"><span class="info"><a href="../jacoco-sessions.html" class="el_session">Sessions</a></span><a href="../index.html" class="el_report">Archives Unleashed Toolkit</a> &gt; <a href="index.source.html" class="el_package">io.archivesunleashed.udfs</a> &gt; <span class="el_source">package.scala</span></div><h1>package.scala</h1><pre class="source lang-java linenums">/*
+ * Copyright © 2017 The Archives Unleashed Project
+ *
+ * Licensed under the Apache License, Version 2.0 (the &quot;License&quot;);
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an &quot;AS IS&quot; BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+package io.archivesunleashed
+
+import io.archivesunleashed.matchbox.{
+  ComputeImageSize,
+  ComputeMD5,
+  ComputeSHA1,
+  DetectLanguage,
+  DetectMimeTypeTika,
+  ExtractBoilerpipeText,
+  ExtractDate,
+  ExtractDomain,
+  ExtractImageLinks,
+  ExtractLinks,
+  GetExtensionMIME,
+  RemoveHTML,
+  RemoveHTTPHeader
+}
+import org.apache.spark.sql.SparkSession
+import org.apache.spark.sql.expressions.UserDefinedFunction
+import org.apache.spark.sql.functions.udf
+
+/** Package object providing UDFs for DataFrames in Scala and PySpark. * */
+<span class="pc" id="L39">package object udfs extends Serializable {</span>
+
+  // Matchbox
+  def computeImageSize: UserDefinedFunction =
+<span class="fc" id="L43">    udf(ComputeImageSize.apply(_: Array[Byte]))</span>
+<span class="fc" id="L44">  def computeMD5: UserDefinedFunction = udf(ComputeMD5.apply(_: Array[Byte]))</span>
+<span class="fc" id="L45">  def computeSHA1: UserDefinedFunction = udf(ComputeSHA1.apply(_: Array[Byte]))</span>
+<span class="fc" id="L46">  def detectLanguage: UserDefinedFunction = udf(DetectLanguage.apply(_: String))</span>
+  def detectMimeTypeTika: UserDefinedFunction =
+<span class="fc" id="L48">    udf(DetectMimeTypeTika.apply(_: Array[Byte]))</span>
+  def extractBoilerpipeText: UserDefinedFunction =
+<span class="fc" id="L50">    udf(ExtractBoilerpipeText.apply(_: String))</span>
+  def extractDate: UserDefinedFunction =
+<span class="fc" id="L52">    udf(ExtractDate.apply(_: String, _: String))</span>
+  // Broadcasts the public suffix list once per Spark application instead of
+  // letting the single-argument ExtractDomain.apply(url) trigger an
+  // independent network fetch on every executor JVM (see
+  // ExtractDomain.broadcast). Rebuilt fresh each time this def is accessed,
+  // but ExtractDomain.broadcast itself caches by applicationId, so this
+  // stays cheap after the first call.
+  def extractDomain: UserDefinedFunction = {
+<span class="fc" id="L60">    val suffixes = ExtractDomain.broadcast(SparkSession.builder().getOrCreate().sparkContext)</span>
+<span class="fc" id="L61">    udf((url: String) =&gt; ExtractDomain(url, suffixes.value))</span>
+  }
+  def extractImageLinks: UserDefinedFunction =
+<span class="fc" id="L64">    udf(ExtractImageLinks.apply(_: String, _: String))</span>
+  def extractLinks: UserDefinedFunction =
+<span class="fc" id="L66">    udf(ExtractLinks.apply(_: String, _: String))</span>
+  def getExtensionMime: UserDefinedFunction =
+<span class="fc" id="L68">    udf(GetExtensionMIME.apply(_: String, _: String))</span>
+<span class="fc" id="L69">  def removeHTML: UserDefinedFunction = udf(RemoveHTML.apply(_: String))</span>
+  def removeHTTPHeader: UserDefinedFunction =
+<span class="fc" id="L71">    udf(RemoveHTTPHeader.apply(_: String))</span>
+  def removePrefixWWW: UserDefinedFunction =
+<span class="fc" id="L73">    udf[String, String](_.replaceAll(&quot;^\\s*www\\.&quot;, &quot;&quot;))</span>
+
+  // Filters
+  def hasContent: UserDefinedFunction =
+<span class="fc" id="L77">    udf((c: String, contentREs: Seq[String]) =&gt; {</span>
+      contentREs
+        .map(re =&gt;
+          (re.r findFirstIn c) match {
+            case Some(v) =&gt; true
+            case None =&gt; false
+          })
+        .exists(identity)
+    })
+  def hasDate: UserDefinedFunction =
+<span class="fc" id="L87">    udf((date: String, dates: Seq[String]) =&gt; {</span>
+      dates
+        .map(re =&gt;
+          date match {
+            case re.r() =&gt; true
+            case _ =&gt; false
+          })
+        .exists(identity)
+    })
+  def hasDomains: UserDefinedFunction =
+<span class="fc" id="L97">    udf((domain: String, domains: Seq[String]) =&gt; domains.contains(domain))</span>
+  def hasHTTPStatus: UserDefinedFunction =
+<span class="fc" id="L99">    udf((statusCode: String, statusCodes: Seq[String]) =&gt; statusCodes.contains(statusCode))</span>
+  def hasImages: UserDefinedFunction =
+<span class="fc" id="L101">    udf((date: String, mimeType: String) =&gt; date != null &amp;&amp; mimeType.startsWith(&quot;image/&quot;))</span>
+  def hasLanguages: UserDefinedFunction =
+<span class="fc" id="L103">    udf((language: String, languages: Seq[String]) =&gt; languages.contains(language))</span>
+  def hasMIMETypes: UserDefinedFunction =
+<span class="fc" id="L105">    udf((mimeType: String, mimeTypes: Seq[String]) =&gt; mimeTypes.contains(mimeType))</span>
+  def hasMIMETypesTika: UserDefinedFunction =
+<span class="fc" id="L107">    udf((mimeType: String, mimeTypesTika: Seq[String]) =&gt; mimeTypesTika.contains(mimeType))</span>
+  def hasUrlPatterns: UserDefinedFunction =
+<span class="fc" id="L109">    udf((urlPattern: String, urlREs: Seq[String]) =&gt; {</span>
+      urlREs
+        .map(re =&gt;
+          urlPattern match {
+            case re.r() =&gt; true
+            case _ =&gt; false
+          })
+        .exists(identity)
+    })
+  def hasUrls: UserDefinedFunction =
+<span class="fc" id="L119">    udf((url: String, urls: Seq[String]) =&gt; urls.contains(url))</span>
+}
+</pre><div class="footer"><span class="right">Created with <a href="http://www.jacoco.org/jacoco">JaCoCo</a> 0.8.4.201905082037</span></div></body></html>
