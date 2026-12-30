@@ -60,7 +60,7 @@ Pull requests are checked for formatting in CI. Scala code must pass [scalafmt](
 
 ```shell
 scalafmt --list
-isort -c -l 88 -m 3 -tc src/main/python/aut/* src/test/python/*.py
+isort -c -l 88 -m 3 --trailing-comma src/main/python/aut/* src/test/python/*.py
 black --check src/main/python/aut/* src/test/python/*.py
 ```
 
