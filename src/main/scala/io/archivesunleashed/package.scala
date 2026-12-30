@@ -44,8 +44,8 @@ import org.apache.spark.rdd.RDD
 import org.apache.spark.sql.types.{BinaryType, IntegerType, StringType, StructField, StructType}
 import org.apache.spark.sql.{DataFrame, Row, SparkSession}
 import org.apache.spark.SparkContext
-import org.archive.webservices.sparkling.io.{HdfsIO, IOUtil}
-import org.archive.webservices.sparkling.util.{IteratorUtil, ManagedVal, RddUtil, ValueSupplier}
+import org.archive.webservices.sparkling.io.IOUtil
+import org.archive.webservices.sparkling.util.{IteratorUtil, ManagedVal, ValueSupplier}
 import org.archive.webservices.sparkling.warc.WarcLoader
 
 import scala.language.postfixOps
@@ -90,9 +90,10 @@ package object archivesunleashed {
      *   an RDD of ArchiveRecords for mapping.
      */
     def loadArchives(path: String, sc: SparkContext): RDD[ArchiveRecord] = {
-      RddUtil.loadFilesLocality(path).flatMap { path =>
+      val (files, open) = ArchiveSource.files(path, sc)
+      files.flatMap { path =>
         val filename = path.split('/').last
-        val in = HdfsIO.open(path, decompress = false)
+        val in = open(path)
         var prev: Option[ManagedVal[ValueSupplier[InputStream]]] = None
         IteratorUtil.cleanup(
           WarcLoader.load(in).filter(r => r.isResponse || r.isRevisit).map { record =>

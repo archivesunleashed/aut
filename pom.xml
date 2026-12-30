@@ -23,6 +23,8 @@
     <scala.version>2.12.18</scala.version>
     <scala.binary.version>2.12</scala.binary.version>
     <hadoop.version>2.7.4</hadoop.version>
+    <hadoop-aws.version>3.3.4</hadoop-aws.version>
+    <awssdk.version>2.20.162</awssdk.version>
     <spark.version>3.5.9</spark.version>
     <guava.version>32.0.0-jre</guava.version>
     <github.global.server>github</github.global.server>
@@ -654,14 +656,29 @@
       <artifactId>Sparkling</artifactId>
       <version>8d9b54a</version>
     </dependency>
-    <!-- Not referenced directly in source, but needed at runtime for
-         s3a:// support (RecordLoader.loadArchives against S3-hosted
-         collections). No test fixture exercises S3, so this has no test
-         coverage either way. -->
+    <!-- Hadoop's S3A connector, for s3a:// paths in RecordLoader.loadArchives. Provided, not
+         bundled: it needs aws-java-sdk-bundle, which carries every AWS service client and would
+         add ~450 MB to the fat jar. Users add it at launch with Spark's packages option
+         (org.apache.hadoop:hadoop-aws:3.3.4), matching the Hadoop their Spark runs on
+         (spark-core's hadoop-client-api, not ${hadoop.version}). -->
     <dependency>
       <groupId>org.apache.hadoop</groupId>
       <artifactId>hadoop-aws</artifactId>
-      <version>${hadoop.version}</version>
+      <version>${hadoop-aws.version}</version>
+      <scope>provided</scope>
+    </dependency>
+    <!-- AWS SDK v2, for s3:// paths read through Sparkling's S3Client/HybridDfsIO
+         (S3_ENDPOINT, AWS_ACCESS_KEY_ID, AWS_SECRET_ACCESS_KEY). Sparkling declares these
+         as provided, so AUT must bundle them; keep the version in step with Sparkling's. -->
+    <dependency>
+      <groupId>software.amazon.awssdk</groupId>
+      <artifactId>s3</artifactId>
+      <version>${awssdk.version}</version>
+    </dependency>
+    <dependency>
+      <groupId>software.amazon.awssdk</groupId>
+      <artifactId>url-connection-client</artifactId>
+      <version>${awssdk.version}</version>
     </dependency>
   </dependencies>
 

@@ -16,6 +16,7 @@
 - Add branch-coverage tests for `CovertLastModifiedDate`, `ExtractDate`, `ExtractDomain`, `ExtractLinks`, `GetExtensionMIME`, `RemoveHTTPHeader`, and `CommandLineApp`, raising branch coverage from 64% to 71%.
 - Adopt a `.scalafmt.conf`, reformat the codebase, and extend the Python formatter CI check to the tests.
 - Update the README for the new dependency versions, and add testing and code formatting sections.
+- `RecordLoader.loadArchives` reads `s3://bucket/key` paths through Sparkling's S3 client (AWS SDK v2), configured by the `S3_ENDPOINT`, `AWS_ACCESS_KEY_ID`, and `AWS_SECRET_ACCESS_KEY` environment variables on the driver. Works with S3-compatible stores, and with Amazon S3 buckets in `us-east-1` (the client always signs for that region; use `s3a://` for other regions).
 
 **Fixed bugs:**
 
@@ -24,6 +25,7 @@
 - Tika 3.x no longer fails at runtime with `NoSuchMethodError` on Spark distributions that bundle an older `commons-io`. `commons-io` is now relocated in the fat jar.
 - PySpark `WriteGraphML` wrote the same stale weight and crawl date for every edge.
 - PySpark `ExtractPopularImages` ignored its `min_width` and `min_height` parameters.
+- `s3a://` paths (and any other path not on the default filesystem) failed in `RecordLoader.loadArchives` with `Wrong FS: ..., expected: file:///`. Each path is now read from its own filesystem, with the settings in `sc.hadoopConfiguration`. [\#556](https://github.com/archivesunleashed/aut/issues/556)
 - Legacy Microsoft Office files (`.doc`, `.ppt`, `.pps`, `.xls`) were missing from `wordProcessorFiles()`, `presentationProgramFiles()`, and `spreadsheets()` when run from the fat jar. It kept only one copy of each `META-INF/services` file, so Tika lost its Office container detector and labelled them `application/x-tika-msoffice`. The fat jar now merges these files, and `TikaServicesIT` checks detection against it.
 
 **Dependency updates:**
@@ -32,6 +34,8 @@
 - Apache Tika 1.23 → 3.2.2 (`tika-parsers-standard-package`, `tika-langdetect-optimaize`). `robots.txt` content is now detected as `text/x-robots` instead of `text/plain`.
 - Sparkling bumped to the current `main` (8d9b54a, 0.3.8-SNAPSHOT)
 - maven-shade-plugin 3.2.1 → 3.6.2
+- hadoop-aws 2.7.4 → 3.3.4, to match the Hadoop that Spark 3.5 runs on, and no longer bundled in the fat jar (along with its AWS SDK v1). For `s3a://` paths, start Spark with `--packages org.apache.hadoop:hadoop-aws:3.3.4`.
+- Added AWS SDK v2 `s3` and `url-connection-client` 2.20.162 for Sparkling's S3 support
 - `commons-compress` pinned to 1.28.0 instead of an open-ended range
 - Removed unused `scala-parser-combinators`, `lintools-datatypes`, `hadoop-mapreduce-client-core`, `webarchive-commons`, and `xercesImpl`
 

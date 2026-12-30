@@ -34,6 +34,7 @@ class RecordLoaderTest extends FunSuite with BeforeAndAfter {
       .setMaster(master)
       .setAppName(appName)
     conf.set("spark.driver.allowMultipleContexts", "true");
+    conf.set(AltSchemeFileSystem.ImplProperty, classOf[AltSchemeFileSystem].getName)
     sc = new SparkContext(conf)
   }
 
@@ -44,6 +45,35 @@ class RecordLoaderTest extends FunSuite with BeforeAndAfter {
       .map(x => x.getUrl)
       .take(1)
     assert(base(0) == "http://www.archive.org/")
+  }
+
+  // #556: a path on a filesystem other than the default one (as s3a:// is) failed with
+  // "Wrong FS: ..., expected: file:///".
+  test("Load WARC from a non-default filesystem") {
+    val urls = RecordLoader
+      .loadArchives(s"${AltSchemeFileSystem.Scheme}://$warcPath", sc)
+      .map(_.getUrl)
+      .collect()
+    val expected = RecordLoader.loadArchives(warcPath, sc).map(_.getUrl).collect()
+    assert(urls.nonEmpty)
+    assert(urls.toSeq == expected.toSeq)
+  }
+
+  test("Load a directory of archives from a non-default filesystem") {
+    val dir = new java.io.File(warcPath).getParent
+    val count = RecordLoader
+      .loadArchives(s"${AltSchemeFileSystem.Scheme}://$dir/*.warc.gz", sc)
+      .count()
+    assert(count == RecordLoader.loadArchives(s"$dir/*.warc.gz", sc).count())
+    assert(count > 0)
+  }
+
+  test("s3:// without S3_ENDPOINT gives a clear error") {
+    assume(sys.env.get("S3_ENDPOINT").isEmpty)
+    val e = intercept[IllegalArgumentException] {
+      RecordLoader.loadArchives("s3://bucket/example.warc.gz", sc)
+    }
+    assert(e.getMessage.contains("S3_ENDPOINT"))
   }
 
   after {
