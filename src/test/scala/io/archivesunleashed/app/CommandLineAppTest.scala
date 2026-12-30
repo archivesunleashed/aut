@@ -933,7 +933,94 @@ class CommandLineAppTest extends FunSuite with BeforeAndAfter {
     val conf = new SparkConf()
       .setMaster(master)
       .setAppName(appName)
+      .set(AltSchemeFileSystem.ImplProperty, classOf[AltSchemeFileSystem].getName)
     sc = new SparkContext(conf)
+  }
+
+  // A filesystem other than the default one, standing in for s3a:// or hdfs:// (#556).
+  private val altOutputDir = new File("target/_AUTCmdAltFsOutputDir").getAbsolutePath
+  private def alt(path: String): String = s"${AltSchemeFileSystem.Scheme}://$path"
+
+  test("Command line app reads from and writes to a non-default filesystem") {
+    app.CommandLineAppRunner.test(
+      Array(
+        inputOpt,
+        alt(warcPath),
+        outputOpt,
+        alt(altOutputDir),
+        extractOpt,
+        "DomainFrequencyExtractor"),
+      sc)
+    val written = new File(altOutputDir).listFiles().map(_.getName)
+    assert(written.contains("_SUCCESS"))
+    assert(written.exists(_.endsWith(".csv")))
+  }
+
+  test("Command line app accepts a glob input") {
+    val glob = new File(warcPath).getParent + "/example.*.warc.gz"
+    app.CommandLineAppRunner.test(
+      Array(inputOpt, glob, outputOpt, outputDir, extractOpt, "DomainFrequencyExtractor"),
+      sc)
+    assert(Files.exists(Paths.get(outputDir, "_SUCCESS")))
+  }
+
+  test("Command line app splits output on a non-default filesystem") {
+    app.CommandLineAppRunner.test(
+      Array(
+        inputOpt,
+        alt(warcPath),
+        outputOpt,
+        alt(altOutputDir),
+        extractOpt,
+        "DomainFrequencyExtractor",
+        "--split"),
+      sc)
+    assert(Files.exists(Paths.get(altOutputDir, "example.warc.gz", "_SUCCESS")))
+  }
+
+  test("Command line app writes graph files to a non-default filesystem") {
+    for ((format, file) <- Seq("gexf" -> "GEXF.gexf", "graphml" -> "GRAPHML.graphml")) {
+      app.CommandLineAppRunner.test(
+        Array(
+          inputOpt,
+          warcPath,
+          outputOpt,
+          alt(altOutputDir),
+          extractOpt,
+          domainGraphOpt,
+          "--output-format",
+          format),
+        sc)
+      val graph = Paths.get(altOutputDir, file)
+      assert(Files.size(graph) > 0)
+      FileUtils.deleteDirectory(new File(altOutputDir))
+    }
+  }
+
+  test("Command line app refuses an existing output on a non-default filesystem") {
+    Files.createDirectories(Paths.get(altOutputDir))
+    assertThrows[IllegalArgumentException] {
+      app.CommandLineAppRunner.test(
+        Array(inputOpt, warcPath, outputOpt, alt(altOutputDir), extractOpt, plainTextOpt),
+        sc)
+    }
+  }
+
+  test("Command line app refuses a missing input on a non-default filesystem") {
+    assertThrows[IllegalArgumentException] {
+      app.CommandLineAppRunner.test(
+        Array(inputOpt, alt("/_abracadabra"), outputOpt, outputDir, extractOpt, plainTextOpt),
+        sc)
+    }
+    assert(!Files.exists(Paths.get(outputDir)))
+  }
+
+  test("Command line app refuses an s3:// output") {
+    assertThrows[IllegalArgumentException] {
+      app.CommandLineAppRunner.test(
+        Array(inputOpt, warcPath, outputOpt, "s3://bucket/out", extractOpt, plainTextOpt),
+        sc)
+    }
   }
 
   test("Command line app functionality tests") {
@@ -972,5 +1059,6 @@ class CommandLineAppTest extends FunSuite with BeforeAndAfter {
     if (Files.exists(Paths.get(outputDir))) {
       FileUtils.deleteDirectory(new File(outputDir))
     }
+    FileUtils.deleteDirectory(new File(altOutputDir))
   }
 }

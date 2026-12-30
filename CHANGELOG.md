@@ -27,6 +27,7 @@
 - PySpark `ExtractPopularImages` ignored its `min_width` and `min_height` parameters.
 - `s3a://` paths (and any other path not on the default filesystem) failed in `RecordLoader.loadArchives` with `Wrong FS: ..., expected: file:///`. Each path is now read from its own filesystem, with the settings in `sc.hadoopConfiguration`. [\#556](https://github.com/archivesunleashed/aut/issues/556)
 - Legacy Microsoft Office files (`.doc`, `.ppt`, `.pps`, `.xls`) were missing from `wordProcessorFiles()`, `presentationProgramFiles()`, and `spreadsheets()` when run from the fat jar. It kept only one copy of each `META-INF/services` file, so Tika lost its Office container detector and labelled them `application/x-tika-msoffice`. The fat jar now merges these files, and `TikaServicesIT` checks detection against it.
+- The `spark-submit` extraction jobs (`CommandLineAppRunner`) only accepted local `--input` and `--output` paths: `hdfs://` and `s3a://` paths failed the existence checks, output paths were mangled (`s3a://bucket/x` became `s3a:/bucket/x`), and GEXF/GraphML output was always written to local disk. Paths are now checked and written through Hadoop's filesystem API, quoted `--input` globs work, and `s3://` inputs are supported.
 
 **Dependency updates:**
 
