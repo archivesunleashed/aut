@@ -1,6 +1,8 @@
 name: Run Scala Formatter (scalafmt)
 
 on:
+  push:
+    branches: [main]
   pull_request:
     branches: [main]
 
@@ -8,10 +10,8 @@ jobs:
   scalafmt-lint:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v1
+      - uses: actions/checkout@v4
+      - uses: coursier/setup-action@v1
         with:
-          fetch-depth: 1
-      - name: Run scalafmt
-        uses: openlawteam/scalafmt-ci@v2
-        with:
-          args: '--list'
+          apps: scalafmt:3.7.7
+      - run: scalafmt --list --non-interactive
