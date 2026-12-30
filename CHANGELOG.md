@@ -1,8 +1,8 @@
 # Changelog
 
-## [Unreleased](https://github.com/archivesunleashed/aut/tree/HEAD)
+## [aut-2.0.0](https://github.com/archivesunleashed/aut/tree/aut-2.0.0) (2026-12-30)
 
-[Full Changelog](https://github.com/archivesunleashed/aut/compare/aut-1.2.0...HEAD)
+[Full Changelog](https://github.com/archivesunleashed/aut/compare/aut-1.2.0...aut-2.0.0)
 
 **Implemented enhancements:**
 
