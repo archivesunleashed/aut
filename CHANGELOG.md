@@ -37,6 +37,7 @@
 - maven-shade-plugin 3.2.1 → 3.6.2
 - hadoop-aws 2.7.4 → 3.3.4, to match the Hadoop that Spark 3.5 runs on, and no longer bundled in the fat jar (along with its AWS SDK v1). For `s3a://` paths, start Spark with `--packages org.apache.hadoop:hadoop-aws:3.3.4`.
 - Added AWS SDK v2 `s3` and `url-connection-client` 2.20.162 for Sparkling's S3 support
+- Maven Central publishing moved from OSSRH (oss.sonatype.org) to the Central Publisher Portal (`central-publishing-maven-plugin` 0.12.0)
 - `commons-compress` pinned to 1.28.0 instead of an open-ended range
 - Removed unused `scala-parser-combinators`, `lintools-datatypes`, `hadoop-mapreduce-client-core`, `webarchive-commons`, and `xercesImpl`
 
