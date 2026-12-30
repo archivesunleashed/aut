@@ -574,7 +574,7 @@
     <dependency>
       <groupId>org.jsoup</groupId>
       <artifactId>jsoup</artifactId>
-      <version>1.15.3</version>
+      <version>1.23.2</version>
     </dependency>
     <!-- Not referenced directly in source, but Spark's own
          org.apache.spark.metrics.sink.MetricsServlet needs it (via
